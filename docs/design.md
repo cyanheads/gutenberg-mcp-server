@@ -6,9 +6,9 @@
 
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
-| `gutenberg_search_books` | Search the Project Gutenberg catalog by title, people, contents, classification, or a combination of discovery filters | `query`, `topic`, `author`, `translator`, `contributor`, `contents`, `lcc`, `media_type`, `languages`, `author_year_start`, `author_year_end`, `sort`, `ids`, `page`, `mime_type`, `copyright` | `readOnlyHint: true` |
+| `gutenberg_search_books` | Search the Project Gutenberg catalog by title, people, contents, classification, or a combination of discovery filters | `query`, `topic`, `author`, `translator`, `contributor`, `contents`, `lcc`, `media_type`, `languages`, `author_year_start`, `author_year_end`, `sort`, `ids`, `page`, `limit`, `mime_type`, `copyright` | `readOnlyHint: true` |
 | `gutenberg_get_book` | Fetch full metadata for a single book by Gutenberg ID | `id` | `readOnlyHint: true`, `idempotentHint: true` |
-| `gutenberg_get_text` | Retrieve the plain-text content of a book, stripped of the license boilerplate, with offset/limit chunking, or a `find` jump to a passage | `id`, `offset`, `limit`, `find` | `readOnlyHint: true`, `idempotentHint: true` |
+| `gutenberg_get_text` | Retrieve the plain-text content of a book, stripped of the license boilerplate, with offset/limit chunking, or a `find` jump to a passage | `id`, `offset`, `limit`, `find`, `all_matches` | `readOnlyHint: true`, `idempotentHint: true` |
 | `gutenberg_browse_popular` | Return the most-downloaded books, optionally filtered by language, topic, format, or copyright status | `languages`, `topic`, `mime_type`, `copyright`, `lcc`, `media_type`, `limit` | `readOnlyHint: true` |
 
 ### Resources
@@ -99,7 +99,9 @@ Each step is independently testable. The text service can be unit-tested with a 
 
 Each mirror query word can occur in a primary title, alternative title, or creator name. The `author` filter instead requires all words to match a single creator’s name or aliases. The mirror's catalog fold ignores case and accents (NFKD, combining-mark removal, then æ→ae, œ→oe, ø→o, ß→ss, ł→l, ð→d, þ→th). Query, translator and topic use this fold; words that fold empty are removed and entirely empty filters are unset. Passage `find` retains its separate accent-sensitive fold. Live matching is upstream-defined and rejects more than four words with `query_requires_mirror` before any request.
 
-Schema v6 adds nullable catalog metadata. A migrated row keeps its data and checkpoint. New RDF fields fill when a harvest processes that row. Canonical author names and stored media types are immediately searchable.
+Schema v6 adds nullable catalog metadata. A migrated row keeps its data and checkpoint. A refresh reprocesses the archive while any row still lacks v6 metadata, even at an unchanged checkpoint. Mirror discovery discloses partial coverage for queries, author aliases, contributors, contents, and LCC while older rows remain. Canonical author names and stored media types are immediately searchable. Schema v7 indexes only rows with SQL NULL `author_aliases`. Discovery checks that index in the same SQLite transaction as the result page. A stored empty list means the record was inspected.
+
+Harvesting downloads the compressed RDF archive beside the SQLite database before opening it for parsing. This releases the network connection before XML processing and page commits. A partial download resumes from its saved byte count when the content mirror confirms the representation with a strong ETag. The entry cursor tracks progress through that representation separately from the byte range.
 
 Schema v5 normalizes stored MARC subtitle/contributor/volume markers, preserving bibliographic separators and literal dollars, then rewrites all five folded columns without harvesting. Titles update with the FTS trigger active; folded-only updates suspend and restore that trigger. Null translator columns remain null. RDF ingestion and live normalization share the title normalizer. Discovery uses `instr` on folded values, preserving literal percent/underscore punctuation rather than FTS token semantics.
 
@@ -140,6 +142,7 @@ tool('gutenberg_search_books', {
       .describe('Result ordering. "popular" (default) sorts by downloads in the last 30 days at the source snapshot, descending. "ascending" and "descending" sort by Gutenberg ID number.'),
     ids: z.array(z.number().int().positive()).optional()
       .describe('Narrow results to specific Gutenberg ID numbers. Other filters (search, topic, languages) still apply when ids is provided — a conflicting language filter will reduce or empty the result. Serialized as comma-separated values in the query string (e.g., ids=84,1342). Use gutenberg_get_book for single-ID lookups; this parameter suits batch pre-fetching of known IDs.'),
+    limit: z.number().int().positive().default(20).describe('Requested books per page, capped at 32.'),
     page: z.number().int().positive().default(1)
       .describe('Page number for paginated results (1-indexed). Each page returns up to 32 books. The response includes totalCount so the caller knows how many pages exist.'),
   }),
@@ -161,6 +164,8 @@ tool('gutenberg_search_books', {
       has_plain_text: z.boolean().describe('True for Text records with UTF-8 plain text; use is_readable for reader support.'),
       is_readable: z.boolean().describe('Eligible Text record with UTF-8 plain text, or HTML without audio formats; mirror file existence is not guaranteed.'),
     })).describe('Matching books, ordered by the sort parameter.'),
+    requestedLimit: z.number().describe('Requested books per page.'),
+    appliedLimit: z.number().describe('Books per page after capping at 32.'),
     totalCount: z.number().describe('Total number of books matching the query across all pages.'),
     page: z.number().describe('Current page number.'),
     hasMore: z.boolean().describe('True if there are additional pages of results.'),
@@ -190,7 +195,7 @@ tool('gutenberg_search_books', {
       reason: 'page_out_of_range',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The requested page number is past the last page of results for this query.',
-      recovery: 'Request a page within the available range, or restart at page 1. The first page reports totalCount — divide it by the page size (32) to find the last page.',
+      recovery: 'Request a page within the available range, or restart at page 1. The first page reports totalCount — divide it by appliedLimit and round up to find the last page.',
     },
     {
       reason: 'catalog_unavailable',
@@ -324,6 +329,7 @@ tool('gutenberg_get_text', {
       .describe('Character offset into the stripped literary text (after boilerplate removal). 0 returns the beginning. Continue at the prior offset + length; the upstream work can change after the cached text expires. With find, the search starts here and the returned chunk starts at the match.'),
     limit: z.number().int().min(1).default(20000)
       .describe('Requested character limit, capped locally at 50,000. Paragraph trimming may return less; continue at offset + length. Trimming never cuts before a find match ends.'),
+    all_matches: z.boolean().optional().describe('With find, return up to 100 match offsets. Continue at match.nextOffset when offsetsTruncated is true.'),
     find: z.string().trim().optional()
       .describe('A passage to locate instead of paging to it: the response starts at the first occurrence at or after offset and adds match, and an absent passage fails with passage_not_found rather than returning other text. Matching ignores letter case and whitespace around find. Any run of spaces, tabs, or line breaks matches any other such run, so a hard-wrapped line still matches. Straight and curly quotes match each other. Accents count: "cafe" does not match "café". Everything else is literal, with no wildcards or patterns, so an italic word stored as _word_ needs its underscores. A blank find is an ordinary read.'),
   }),
@@ -345,6 +351,9 @@ tool('gutenberg_get_text', {
     match: z.object({
       offset: z.number().describe('Start of the match, in the same coordinates as offset and totalChars.'),
       length: z.number().describe('Characters the match spans in the stored text. Can differ from the length of find, since a whitespace run matches a run of any length.'),
+      offsets: z.array(z.number()).optional().describe('Start positions of the returned matches.'),
+      offsetsTruncated: z.boolean().optional().describe('Additional matches follow this page.'),
+      nextOffset: z.number().optional().describe('End of the final match on a truncated page.'),
       laterMatches: z.number().describe('Non-overlapping occurrences after this one. While above 0, repeat the same find with offset = match.offset + match.length for the next.'),
     }).optional().describe('Where find matched. Absent on a read without find.'),
   }),
@@ -436,9 +445,9 @@ tool('gutenberg_get_text', {
 })
 ```
 
-**`format()` rendering:** provenance and title (Markdown-escaped), chunk position, requested/applied limits, then literary text in a fence longer than any embedded backtick run. Structured text and offsets remain unchanged. A `find` read adds a `**Match:**` line with the match offset, length, and later-match count before the text. When `hasMore` is true, continue with `offset + length`, and a `find` read's closing line says to drop `find`, because keeping it jumps to the next occurrence or fails with `passage_not_found`. When `match.laterMatches` is above 0, a closing line gives the offset for the next occurrence with the same `find`.
+**`format()` rendering:** provenance and title (Markdown-escaped), chunk position, requested/applied limits, then literary text in a fence longer than any embedded backtick run. Structured text and offsets remain unchanged. A `find` read adds a `**Match:**` line with the match offset, length, and later-match count before the text. When `hasMore` is true, continue with `offset + length`, and a `find` read's closing line says to drop `find`, because keeping it jumps to the next occurrence or fails with `passage_not_found`. An ordinary find with later matches gives the next occurrence's starting search offset. An all-matches page lists the returned offsets and supplies a continuation only if the list is truncated.
 
-**Passage search (`find`):** one scan over the text the server already stores, from `offset`, with no index. The scan compares one key per UTF-16 code unit: case-folded, every whitespace unit collapsed into one key (and a run of them read as one), straight and curly quotes sharing a key. A unit whose case fold changes length compares as itself, so match offsets stay in stored-text coordinates. The first match sets `match`, the returned chunk starts there, and the same scan counts non-overlapping later matches. The caller's signal is checked before the scan, since nothing can abort it once it holds the event loop. `limit` still applies from the match start: trimming to a paragraph break never cuts before the match end, and a `limit` below the match length cuts the match short.
+**Passage search (`find`):** one scan over the text the server already stores, from `offset`, with no index. The scan compares one key per UTF-16 code unit: case-folded, every whitespace unit collapsed into one key (and a run of them read as one), straight and curly quotes sharing a key. A unit whose case fold changes length compares as itself, so match offsets stay in stored-text coordinates. The first match sets `match`, the returned chunk starts there, and the same scan counts non-overlapping later matches. With `all_matches` it retains up to 100 start positions and the actual source end of the final returned hit for continuation. Whitespace folding can give two occurrences different lengths in the stored text. The caller's signal is checked before the scan, since nothing can abort it once it holds the event loop. `limit` still applies from the match start: trimming to a paragraph break never cuts before the match end, and a `limit` below the match length cuts the match short.
 
 ---
 
@@ -446,7 +455,7 @@ tool('gutenberg_get_text', {
 
 **Purpose:** Rank the most-downloaded books with language, topic, MIME-prefix, copyright, media-type, and LCC filters. Entry point for discovery ("what are the most-read classics?").
 
-**Source:** the same mirror-first search path, first page only (up to 32), with popular sorting and the shared discovery filters. Media type uses case-insensitive exact equality and LCC uses literal case-insensitive prefixes. Each list matches any entry. An active media-type or LCC filter requires the local mirror. Truncated responses carry a typed `continuation` with tool `gutenberg_search_books` and executable `arguments` preserving all filters. When the local cap cuts a page, continuation repeats page 1; a fully shown page advances to page 2. Empty results preserve requested/applied caps, `shown: 0`, `truncated: false`, criteria and a notice, with no continuation.
+**Source:** the same mirror-first search path, first page only (up to 32), with popular sorting and the shared discovery filters. Media type uses case-insensitive exact equality and LCC uses literal case-insensitive prefixes. Each list matches any entry. An active media-type or LCC filter requires the local mirror. Truncated responses carry a typed `continuation` with tool `gutenberg_search_books` and executable `arguments` preserving all filters. The continuation starts at page 2 with the same applied page size so it begins at the first unseen book. Empty results preserve requested/applied caps, `shown: 0`, `truncated: false`, criteria and a notice, with no continuation.
 
 ```ts
 tool('gutenberg_browse_popular', {
@@ -482,7 +491,7 @@ tool('gutenberg_browse_popular', {
       has_plain_text: z.boolean().describe('True if media_type is "Text" AND a UTF-8 text/plain format is available via gutenberg_get_text.'),
       is_readable: z.boolean().describe('Eligible Text record with UTF-8 plain text, or HTML without audio formats; mirror file existence is not guaranteed.'),
     })).describe('Top books by downloads in the last 30 days at the source snapshot, most popular first.'),
-    totalInCatalog: z.number().describe('Total books matching the filter in the full catalog (useful for context — "top 20 of 60,000").'),
+    totalInCatalog: z.number().describe('Number of known matches across all pages. Check the notice for partial RDF coverage.'),
     requestedLimit: z.number().describe('Book limit requested before capping.'),
     appliedLimit: z.number().describe('Book limit applied locally, at most 32.'),
   }),
@@ -574,7 +583,7 @@ Rather than cutting at exactly `offset + limit` characters, find the last `\n\n`
 
 ### Caching
 
-Cache the extracted (stripped, normalized) text through tenant-scoped storage at `gutenberg/text/v4/{id}`, with a 24-hour TTL. Chunking and passage search run after cache lookup. The version segment moves whenever the pipeline changes stored text, so offsets from an older key version do not carry over. Fetching and processing buffer the whole book in memory; the one size bound is the 40 MiB download ceiling, and there is no synchronous parsing deadline.
+Cache the extracted (stripped, normalized) text through tenant-scoped storage at `gutenberg/text/v5/{id}`, with a 24-hour TTL. Chunking and passage search run after cache lookup. The version segment moves whenever the pipeline changes stored text, so offsets from an older key version do not carry over. Fetching and processing buffer the whole book in memory; the one size bound is the 40 MiB download ceiling, and there is no synchronous parsing deadline.
 
 Catalog page, single-book and text cache writes are awaited best effort: a rejected write returns fetched data and logs `Cache write failed` with only the safe cache key. Caller cancellation preserves the original rejection. Cache reads and eviction retain their existing behavior. Text response titles and provenance come from current normalized catalog metadata even when a text cache entry retains an older title; the text cache key and offsets do not change.
 
@@ -584,6 +593,7 @@ A small minority of books lack a `text/plain; charset=utf-8` format and only hav
 - Fetch the mirror's `/cache/epub/N/pgN-images.html` (ID-derived, like the plain-text path — never the catalog record's raw `text/html` format URL, which points at the main site)
 - Tokenize once with parse5-sax-parser, excluding title, script, style, and nested template content without building a document tree
 - Decode character references once during parsing; retain Unicode and literal escaped references
+- In an HTML stanza, adjacent verse-line blocks are separated by one newline. A blank line separates stanzas.
 - A `<br>` emits one newline, matching the plain-text editions' one newline per line with a blank line between stanzas and other blocks. Outside `<pre>`, the ASCII whitespace after it up to the next visible text (the source line break and indentation, which a browser drops at a line start) emits nothing; `&nbsp;` indentation stays, and other source whitespace stays as it is, so hard-wrapped prose and cells keep their lines. Inside `<pre>`, `a<br>\nb` reads `a\n\nb`
 - Preserve block breaks, table cell separators, and distinct rows, including optional closing tags. Whitespace-only text outside an open cell (between table, row, and cell tags) is source layout and is dropped, so it cannot break a row across lines; a nested table's cells never end the cell that holds it, and a row or the table closes a cell the tokenizer saw no end tag for
 - Empty every line that holds no visible character: indentation nodes, `&nbsp;` spacers, and empty cells leave such lines. Plain-text editions keep theirs, since they are the source's own
@@ -672,7 +682,7 @@ gutenberg_get_text(id=84, offset=20000, limit=20000)
 | **ASCII-only entries are unreadable** | Older catalog entries whose only plain-text format is `text/plain; charset=us-ascii` have no path on the PG-sanctioned mirror this server sources from — serving them would require fetching the human-only main site, which its Terms of Use prohibit. These return `no_text_format` rather than falling back to the main site. |
 | **No chapter-aware chunking** | Chapter boundaries in Gutenberg plain-text files are not consistently marked across the catalog (headings vary — "Chapter I", "CHAPTER 1", "Part First", etc.). The design uses paragraph-boundary chunking, which is reliable and consistent. True chapter detection would require per-book parsing heuristics and is deferred; `find` with the heading text jumps to a chapter start without it. |
 | **HTML fallback quality** | Books fetched via the HTML fallback may include formatting artifacts from markup conversion. The `sourceFormat` field signals this so agents can note the limitation. |
-| **Gutendex page size capped at 32** | The Gutendex API returns at most 32 results per page with no `page_size` parameter. Agents needing more results must call `gutenberg_search_books` multiple times with incrementing `page` values. |
+| **Gutendex page size capped at 32** | The Gutendex API returns at most 32 results per page with no `page_size` parameter. Search maps its requested page onto one or two Gutendex pages. On either source, callers retain their chosen `limit` when advancing `page`. |
 | **Very large books** | War and Peace is ~3MB of stripped text, over 150 20,000-character chunks. The in-process cache holds this fine, but complete ingestion by an agent would require many sequential calls. This is a corpus property, not a server limitation — the chunking design exists specifically to handle it. The largest files are a download limit: a file over 8 MiB reads as four parallel ranges (*Webster's Unabridged Dictionary*, 28,956,350 bytes, in about 25–27 s), and one over 40 MiB fails with `text_too_large`. |
 | **Gutenberg mirror latency** | The configured content mirror can be slow, and gutenberg.pglaf.org caps each connection at about 0.3–0.4 MB/s. The same host serves book text, the bulk catalog archive, and per-book catalog records, so while it is down a `gutenberg_get_book` the local mirror cannot answer fails along with reading. A shared 50s upstream allowance permits slow successful downloads, and the 24-hour text cache avoids repeated fetches. Eligible formats do not guarantee file existence; missing files retain `text_file_not_found`. |
 | **Gutendex API availability** | Gutendex is a community-run service, and cold queries routinely stall past its own gateway boundary. It answers search and popularity browse only when the local mirror cannot. A ladder that exhausts its budget surfaces `catalog_unavailable` with a retry hint, and a refusal surfaces `catalog_rejected`; the `GUTENDEX_BASE_URL` override exists to allow fallback to a private Gutendex instance if the public one is unavailable. |

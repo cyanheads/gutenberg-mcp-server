@@ -2,7 +2,7 @@
 
 **Server:** gutenberg-mcp-server
 **Version:** 0.3.4
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
 **Zod:** ^4.6.7
@@ -142,9 +142,9 @@ export function getServerConfig() {
 }
 ```
 
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`MY_API_KEY`) not the path (`apiKey`). Throws `ConfigurationError`, which the framework prints as a clean startup banner.
+`parseEnvConfig` maps Zod schema paths to environment variable names. It loads `./.env` once per process on the first `process.env` read, including before `createApp()` under Node. A `ConfigurationError` raised in `setup()` prints as a startup banner.
 
-For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false/1/0/yes/no/on/off` and rejects anything else, so `=false` actually disables.
+Use `z.stringbool()` for environment booleans. It accepts `true/false`, `1/0`, `yes/no`, `y/n`, `on/off`, and `enabled/disabled`.
 
 ### Server identity and instructions
 
@@ -246,7 +246,7 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 
 ## Structure
 
-Discovery uses the ready RDF mirror with case- and accent-insensitive substring predicates before counts, ordering and paging; cold/unreadable mirrors fall back live to Gutendex, where matching is upstream-defined. A single-book lookup (`gutenberg_get_book`, and the record `gutenberg_get_text` reads first) goes mirror, then cache, then the book's per-book RDF on the content mirror (`<GUTENBERG_TEXT_BASE_URL>/cache/epub/<id>/pg<id>.rdf`), never Gutendex; an RDF 404 is `not_found`. Every catalog fetch shares one classifier: other 4xx except 408 and 429, and 501, are the non-retryable `catalog_rejected`; 408, 429, 5xx, timeouts, and an unparsable 2xx are `catalog_unavailable`. Text over 8 MiB (uncompressed, with `Accept-Ranges: bytes` and a strong ETag) reads as four parallel byte ranges; a declared size over 40 MiB fails with `text_too_large`. Every query word applies locally; live fallback rejects more than four words with `query_requires_mirror`. `ids: []` selects nothing without catalog I/O. Empty discovery succeeds with source-aware guidance naming only supplied filters and normalized typed criteria. Optional mirror language diagnostics cannot invalidate an answered search. MIME type/subtype prefixes are lowercased while parameter suffix case stays literal; tri-state copyright filters apply on both sources. Browse continuation preserves filters and repeats page 1 if its cap cuts the first page. Schema v5 normalizes stored titles with the FTS trigger active, then rewrites all five catalog-folded fields with it suspended, preserving null translator columns without harvesting. Schema v6 adds nullable RDF metadata. Fresh harvests and per-book RDF expose author aliases and webpages, alternative titles, role-tagged contributors, contents, LCC, release date, imprint, and reading ease. Search accepts mirror-only author, contributor, contents, media-type, and LCC filters; browse accepts media type and LCC. Both tools report those row fields. Catalog answers carry the source (mirror, live Gutendex, or per-book RDF) and the mirror’s last recorded archive checkpoint when available. The mirror-only `translator` filter fails with `translator_requires_mirror` on live fallback. Standalone catalog network work retains 15 seconds; reading shares one absolute 50-second upstream allowance across catalog and text. Cache writes are awaited best effort and cancellation stays unchanged. The parsed per-book record caches at `gutenberg/book/v2/{id}` and extracted text at `gutenberg/text/v4/{id}`; the text key version moves whenever the pipeline changes stored text, such as HTML `<br>` reading as one newline. A text file's 404 is `text_file_not_found`; 501 and other 4xx but 408 and 429 are `text_fetch_rejected`.
+Discovery uses the ready RDF mirror with case- and accent-insensitive substring predicates before counts, ordering and paging; cold/unreadable mirrors fall back live to Gutendex, where matching is upstream-defined. A single-book lookup (`gutenberg_get_book`, and the record `gutenberg_get_text` reads first) goes mirror, then cache, then the book's per-book RDF on the content mirror (`<GUTENBERG_TEXT_BASE_URL>/cache/epub/<id>/pg<id>.rdf`), never Gutendex; an RDF 404 is `not_found`. Every catalog fetch shares one classifier: other 4xx except 408 and 429, and 501, are the non-retryable `catalog_rejected`; 408, 429, 5xx, timeouts, and an unparsable 2xx are `catalog_unavailable`. Text over 8 MiB (uncompressed, with `Accept-Ranges: bytes` and a strong ETag) reads as four parallel byte ranges; a declared size over 40 MiB fails with `text_too_large`. Every query word applies locally; live fallback rejects more than four words with `query_requires_mirror`. `ids: []` selects nothing without catalog I/O. Empty discovery succeeds with source-aware guidance naming only supplied filters and normalized typed criteria. Optional mirror language diagnostics cannot invalidate an answered search. MIME type/subtype prefixes are lowercased while parameter suffix case stays literal; tri-state copyright filters apply on both sources. Search defaults to 20 books per page and caps requests at 32. Browse continuations preserve filters and page size and start at the first unseen book. Schema v5 normalizes stored titles with the FTS trigger active, then rewrites all five catalog-folded fields with it suspended, preserving null translator columns without harvesting. Schema v6 adds nullable RDF metadata. Refresh repairs incomplete rows even at an unchanged archive checkpoint. Discovery reports partial coverage for affected predicates until repair completes. Fresh harvests and per-book RDF expose author aliases and webpages, alternative titles, role-tagged contributors, contents, LCC, release date, imprint, and reading ease. Search accepts mirror-only author, contributor, contents, media-type, and LCC filters; browse accepts media type and LCC. Both tools report those row fields. Catalog answers carry the source (mirror, live Gutendex, or per-book RDF) and the mirror’s last recorded archive checkpoint when available. The mirror-only `translator` filter fails with `translator_requires_mirror` on live fallback. Standalone catalog network work retains 15 seconds; reading shares one absolute 50-second upstream allowance across catalog and text. Cache writes are awaited best effort and cancellation stays unchanged. The parsed per-book record caches at `gutenberg/book/v2/{id}` and extracted text at `gutenberg/text/v5/{id}`; the text key version moves whenever the pipeline changes stored text, such as HTML `<br>` reading as one newline. A text file's 404 is `text_file_not_found`; 501 and other 4xx but 408 and 429 are `text_fetch_rejected`.
 
 ```text
 src/
@@ -264,7 +264,8 @@ src/
       catalog-mirror-service.ts         # Local SQLite+FTS5 catalog mirror — instance, RDF ingester, read helpers
       catalog-mirror-store.ts           # Mirror schema and Book <-> row mapping
       mirror-cli.ts                     # `gutenberg-mcp-server mirror init|refresh|verify`, dispatched from index.ts
-      rdf-archive-stream.ts             # Bulk rdf-files.tar.bz2 download, decompression, and untar
+      rdf-archive-download.ts           # Download and resume the compressed catalog archive
+      rdf-archive-stream.ts             # Stream RDF entries from the downloaded archive
       rdf-book-parser.ts                # Per-book RDF/XML into the normalized Book shape
     gutenberg-text/
       gutenberg-text-service.ts         # Plain-text retrieval, boilerplate stripping, caching, chunking
@@ -365,12 +366,12 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` author, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `gutenberg-mcp-server mirror <action>` | The mirror lifecycle from an installed package under Node or Bun (`npx -y @cyanheads/gutenberg-mcp-server mirror init`); prints `mirror path: <absolute path>` first. Default path `$XDG_DATA_HOME/gutenberg-mcp-server/gutenberg-catalog.sqlite` (`~/.local/share` when unset, empty, or relative) |
 | `bun run mirror:init` | `bun ./dist/index.js mirror init` (build first): full harvest of the Project Gutenberg catalog into the local mirror. Resumable; run out-of-band, never at startup |
-| `bun run mirror:refresh` | `mirror refresh`: re-harvest when the bulk RDF archive has been rebuilt; no-op when it has not |
-| `bun run mirror:verify` | `mirror verify`: row count, sync state, and SQLite integrity. Exits 1 on a failed integrity check, or when no mirror exists at the path (creating nothing) |
+| `bun run mirror:refresh` | `mirror refresh`: re-harvest when the archive changes or pre-v6 rows need metadata |
+| `bun run mirror:verify` | `mirror verify`: row count, sync state, SQLite integrity, and FTS index consistency. The FTS check takes the SQLite write lock. Exits 1 when integrity fails or the mirror path is missing. |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
@@ -443,7 +444,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas use JSON-Schema-serializable types and describe all fields. An input `.transform()` advertises its input type. Output schemas require a directly serializable type.
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
