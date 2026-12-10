@@ -8,7 +8,11 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { getGutendexService } from '@/services/gutendex/gutendex-service.js';
-import { normalizeSearchParams } from '@/services/gutendex/types.js';
+import {
+  discoveryWindow,
+  MAX_DISCOVERY_LIMIT,
+  normalizeSearchParams,
+} from '@/services/gutendex/types.js';
 import {
   catalogAsOfSchema,
   catalogProvenanceTrailer,
@@ -19,9 +23,12 @@ import {
 import {
   discoveryCriteria,
   discoveryFilters,
+  discoveryLimit,
   discoveryNotice,
   LANGUAGE_CODE_MESSAGE,
 } from '../discovery-criteria.js';
+
+const continuationArgs = discoveryCriteria.extend({ limit: discoveryLimit });
 
 export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
   title: 'Browse Popular Gutenberg Books',
@@ -46,14 +53,7 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
       .describe(
         'Filter by a subject or bookshelf keyword (case-insensitive phrase match). Example: "science fiction", "adventure", "detective". Applies on top of the language filter.',
       ),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .default(20)
-      .describe(
-        'Requested number of books. Default 20; requests above 32 are capped locally at 32.',
-      ),
+    limit: discoveryLimit,
   }),
 
   output: z.object({
@@ -106,7 +106,7 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
     totalInCatalog: z
       .number()
       .describe(
-        'Total books matching the filter in the full catalog (useful for context — "top 20 of 60,000").',
+        'Number of known matches across all pages. Check the notice for partial RDF coverage.',
       ),
   }),
 
@@ -116,26 +116,29 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
     effectiveCriteria: discoveryCriteria.describe(
       'Normalized browse criteria, including popular sort and first page.',
     ),
-    notice: z.string().optional().describe('Guidance for empty or capped results.'),
+    notice: z
+      .string()
+      .optional()
+      .describe('Guidance for empty or capped results and partial RDF coverage.'),
     continuation: z
       .object({
         tool: z
           .literal('gutenberg_search_books')
-          .describe('Tool to call for the remaining matching books.'),
-        arguments: discoveryCriteria.describe(
-          'Executable search arguments preserving all filters. Page 1 may repeat already shown books when the browse cap cuts a page.',
+          .describe('Tool to call for the remaining known matches.'),
+        arguments: continuationArgs.describe(
+          'Executable search arguments preserving filters and applied page size. Starts at the first unseen match.',
         ),
       })
       .optional()
-      .describe('Present only when more matching books exist.'),
-    truncated: z.boolean().describe('True when the catalog held more matches than were returned.'),
+      .describe('Present only when more known matches exist.'),
+    truncated: z.boolean().describe('True when more known matches exist than were returned.'),
     shown: z.number().describe('Number of books returned in this response.'),
     cap: z.number().describe('The limit that was applied.'),
     truncationCeiling: z
       .number()
       .optional()
       .describe(
-        'Downloads in the last 30 days at the source snapshot for the least-popular book shown; omitted books have at most this count.',
+        'Downloads in the last 30 days at the source snapshot for the least-popular book shown; known matches omitted from this page have at most this count.',
       ),
   },
 
@@ -152,9 +155,7 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
           ? markdown()
               .text(`Continue with ${value.tool} `)
               .inlineCode(JSON.stringify(value.arguments))
-              .text(
-                '. Page 1 repeats the first page when the browse cap leaves unseen books on it.',
-              )
+              .text('.')
               .build()
           : '',
     },
@@ -163,9 +164,7 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
       // enrichment store, so this fires on complete results too — branch on the
       // value rather than always claiming truncation.
       render: (value) =>
-        value
-          ? 'Truncated — the catalog holds more matching books than are shown here.'
-          : 'Complete — every matching book in the catalog is shown here.',
+        value ? 'More known matches are available.' : 'All counted matches are shown here.',
     },
     shown: {
       render: (value) =>
@@ -178,8 +177,7 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
       render: (value) =>
         value === undefined
           ? ''
-          : `The least-popular book shown has ${value.toLocaleString()} downloads in the last 30 days (source snapshot); omitted books have at most this count. ` +
-            'To page through the full result set, use the gutenberg_search_books continuation above.',
+          : `The least-popular book shown has ${value.toLocaleString()} downloads in the last 30 days (source snapshot). Other known matches omitted from this page have at most this count. Use the gutenberg_search_books continuation above to retrieve them.`,
     },
   },
 
@@ -220,6 +218,7 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
       copyright: input.copyright,
       media_type: input.media_type,
       lcc: input.lcc,
+      limit: input.limit,
       sort: 'popular',
       page: 1,
     });
@@ -236,29 +235,30 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
 
     const notice = await discoveryNotice(criteria, result, ctx);
 
-    const appliedLimit = Math.min(input.limit, 32);
-    const limited = result.books.slice(0, appliedLimit);
+    const { appliedLimit } = discoveryWindow(criteria);
+    const { books } = result;
 
-    if (result.totalCount > limited.length) {
+    if (result.hasMore) {
       ctx.enrich({
         continuation: {
           tool: 'gutenberg_search_books',
-          arguments: discoveryCriteria.parse({
+          arguments: continuationArgs.parse({
             ...criteria,
-            page: limited.length < result.books.length ? 1 : (result.page ?? 1) + 1,
+            limit: appliedLimit,
+            page: 2,
           }),
         },
       });
-      const ceiling = limited.at(-1)?.download_count;
+      const ceiling = books.at(-1)?.download_count;
       ctx.enrich.truncated({
-        shown: limited.length,
+        shown: books.length,
         cap: appliedLimit,
         ...(ceiling !== undefined && { ceiling }),
         guidance: [
           notice,
-          appliedLimit < 32
-            ? 'The catalog holds more matches than shown. Raise limit (max 32) for a longer list, or use gutenberg_search_books to page through all results.'
-            : 'The catalog holds more matches than shown. Use the gutenberg_search_books continuation to page through all results.',
+          appliedLimit < MAX_DISCOVERY_LIMIT
+            ? 'Raise limit (max 32) for a longer list, or use the gutenberg_search_books continuation to page through known matches.'
+            : 'Use the gutenberg_search_books continuation to page through known matches.',
         ]
           .filter(Boolean)
           .join(' '),
@@ -268,14 +268,14 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
       // `ctx.enrich.truncated(...)` writes `truncated: true` unconditionally — so
       // the complete case has to populate them through the loose call, or the
       // effective-output parse rejects an otherwise-valid response.
-      ctx.enrich({ truncated: false, shown: limited.length, cap: appliedLimit });
+      ctx.enrich({ truncated: false, shown: books.length, cap: appliedLimit });
       if (notice) ctx.enrich.notice(notice);
     }
 
     return {
       requestedLimit: input.limit,
       appliedLimit,
-      books: limited.map((b) => ({
+      books: books.map((b) => ({
         id: b.id,
         title: b.title,
         authors: discoveryAuthors(b.authors),
@@ -293,7 +293,7 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
   format: (result) => {
     const lines: string[] = [];
     lines.push(
-      `**Top ${result.books.length} of ${result.totalInCatalog.toLocaleString()} books in catalog**`,
+      `**Top ${result.books.length} of ${result.totalInCatalog.toLocaleString()} known matches**`,
     );
     lines.push('');
 

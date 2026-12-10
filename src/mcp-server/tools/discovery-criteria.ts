@@ -4,11 +4,19 @@
  */
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { getGutendexService } from '@/services/gutendex/gutendex-service.js';
-import type { SearchParams } from '@/services/gutendex/types.js';
+import { DEFAULT_DISCOVERY_LIMIT, type SearchParams } from '@/services/gutendex/types.js';
 
 /** Actionable item-length error without changing the advertised language schema. */
 export const LANGUAGE_CODE_MESSAGE =
   'Use a catalog language code such as "en" or "fr". Pass several codes as separate items.';
+
+/** Shared page size accepted by both discovery tools. */
+export const discoveryLimit = z
+  .number()
+  .int()
+  .positive()
+  .default(DEFAULT_DISCOVERY_LIMIT)
+  .describe('Requested number of books. Default 20; requests above 32 are capped at 32.');
 
 /** Filters shared by search, browse, criteria echo and continuation arguments. */
 export const discoveryFilters = {
@@ -117,17 +125,38 @@ export const discoveryCriteria = z.object({
     .int()
     .positive()
     .default(1)
-    .describe('One-indexed page of at most 32 matches. Pages beyond the result range are errors.'),
+    .describe('One-indexed page using the applied limit.'),
 });
+
+/** Coverage guidance is included even if the observed result set is empty or truncated. */
+const PARTIAL_RDF_NOTICE =
+  'RDF metadata coverage is partial. Some catalog rows still need inspection, so the books shown and the match count only reflect known matches. Ask the operator to run mirror refresh before relying on these filters.';
 
 /** Compose discovery guidance once from the supplied criteria and the source that answered. */
 export async function discoveryNotice(
   criteria: SearchParams,
-  result: { books: { id: number }[]; source?: string; page: number; hasMore: boolean },
+  result: {
+    books: { id: number }[];
+    source?: string;
+    page: number;
+    hasMore: boolean;
+    partialCoverage?: true;
+  },
   ctx: Context,
 ): Promise<string | undefined> {
   if (criteria.ids?.length === 0)
     return 'The empty ID selection selects no books. Supply one or more IDs, or omit ids to search the catalog.';
+  if (result.partialCoverage) {
+    if (
+      criteria.ids?.length &&
+      result.page === 1 &&
+      !result.hasMore &&
+      result.books.length < new Set(criteria.ids).size
+    ) {
+      return `${PARTIAL_RDF_NOTICE} Omitted IDs may still match after refresh.`;
+    }
+    return PARTIAL_RDF_NOTICE;
+  }
   const notices: string[] = [];
   if (
     result.source === 'live' &&

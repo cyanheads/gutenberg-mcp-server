@@ -70,8 +70,17 @@ describe('catalogStoreSpec', () => {
       const before = await old.readState();
       await old.close();
       const db = await store.raw();
-      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 6 }]);
+      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 7 }]);
       expect(await store.readState()).toEqual(before);
+      expect(
+        db
+          .prepare('EXPLAIN QUERY PLAN SELECT id FROM books WHERE author_aliases IS NULL LIMIT 1')
+          .all(),
+      ).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ detail: expect.stringContaining('books_uninspected_rdf') }),
+        ]),
+      );
       const { rows } = await store.query({ match: 'frankenstein', limit: 2, offset: 0 });
       expect(rows).toHaveLength(1);
       expect(rows[0]?.authors).toBe(
@@ -414,7 +423,7 @@ describe('catalogStoreSpec', () => {
               .all(),
           ).toEqual([{ translators_folded: '["grenier, edouard","maude, louise"]' }]);
           expect(await store.readState()).toEqual(before);
-          expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 6 }]);
+          expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 7 }]);
           expect((await store.integrityCheck()).ok).toBe(true);
 
           for (const translator of ['ÉDOUARD', 'louise grenier']) {
@@ -485,7 +494,7 @@ describe('catalogStoreSpec', () => {
       try {
         expect(await columnNames(store)).toContain('translators_folded');
         const db = await store.raw();
-        expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 6 }]);
+        expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 7 }]);
         expect(await updateTrigger(store)).toHaveLength(1);
         await store.applyBatch([rowFromBook(parse(1399))], []);
         const { rows } = await store.query({ limit: 1, offset: 0 });

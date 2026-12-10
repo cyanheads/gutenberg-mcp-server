@@ -35,8 +35,10 @@ import { withUpstreamDeadline } from '@/services/upstream-deadline.js';
 import { isRejection } from '@/services/upstream-rejection.js';
 import {
   type Book,
+  discoveryWindow,
   hasPlainText,
   isReadable,
+  MAX_DISCOVERY_LIMIT,
   normalizeSearchParams,
   normalizeTitle,
   type RawBook,
@@ -93,7 +95,8 @@ const CATALOG_TTL_SECONDS = 3600; // 1 hour
 const MIRROR_ONLY_FILTERS = ['author', 'contributor', 'contents', 'media_type', 'lcc'] as const;
 
 type DiscoveryProvenance =
-  | { source: 'mirror' | 'live'; catalogAsOf: string | null }
+  | { source: 'mirror'; catalogAsOf: string | null; partialCoverage?: true }
+  | { source: 'live'; catalogAsOf: null }
   | { source: 'none'; catalogAsOf?: never };
 
 type BookLookup = { book: Book; source: 'mirror' | 'rdf'; catalogAsOf: string | null };
@@ -284,11 +287,16 @@ export class GutendexService {
   }
 
   /** Fetch and parse a raw Gutendex page, with cache. */
-  private async fetchPage(params: SearchParams, ctx: Context): Promise<RawBooksPage> {
+  private async fetchPage(
+    params: SearchParams,
+    ctx: Context,
+    deadlineAtMs: number,
+  ): Promise<RawBooksPage> {
     const url = this.buildSearchUrl(params);
     const cacheKey = urlCacheKey('gutendex/page/', url);
 
     const cached = await ctx.state.get<RawBooksPage>(cacheKey);
+    ctx.signal.throwIfAborted();
     if (cached) {
       /**
        * `ctx.log` is a dual sink — every call also leaves as
@@ -320,7 +328,7 @@ export class GutendexService {
             : undefined,
       },
       ctx,
-      CATALOG_BUDGET_MS,
+      deadlineAtMs - Date.now(),
     );
 
     await bestEffortCache(ctx, cacheKey, page, CATALOG_TTL_SECONDS);
@@ -341,13 +349,14 @@ export class GutendexService {
     ctx.signal.throwIfAborted();
     params = normalizeSearchParams(params);
     const pageNumber = params.page ?? 1;
+    const { appliedLimit, offset } = discoveryWindow(params);
     if (params.ids?.length === 0)
       return { books: [], totalCount: 0, hasMore: false, page: pageNumber, source: 'none' };
     const mirrored = await this.mirrorSearch(params, ctx);
     ctx.signal.throwIfAborted();
     if (mirrored !== null) {
       const { mirror, result } = mirrored;
-      if (pageNumber > 1 && (pageNumber - 1) * 32 >= result.total) {
+      if (pageNumber > 1 && offset >= result.total && !result.partialCoverage) {
         throw notFound('The requested page is beyond the available result range.', {
           reason: 'page_out_of_range',
         });
@@ -355,10 +364,11 @@ export class GutendexService {
       return {
         books: result.books,
         totalCount: result.total,
-        hasMore: pageNumber * 32 < result.total,
+        hasMore: offset + appliedLimit < result.total,
         page: pageNumber,
         source: 'mirror',
         catalogAsOf: await catalogCheckpoint(mirror, ctx),
+        ...(result.partialCoverage && { partialCoverage: result.partialCoverage }),
       };
     }
     if (params.translator) {
@@ -381,12 +391,56 @@ export class GutendexService {
         ...ctx.recoveryFor('filter_requires_mirror'),
       });
     }
-    const page = await this.fetchPage(params, ctx);
-    const books = page.results.map(normalizeBook);
+    const nativePage = Math.floor(offset / MAX_DISCOVERY_LIMIT) + 1;
+    const start = offset % MAX_DISCOVERY_LIMIT;
+    const deadlineAtMs = Date.now() + CATALOG_BUDGET_MS;
+    const page = await this.fetchPage({ ...params, page: nativePage }, ctx, deadlineAtMs);
+    if (pageNumber > 1 && offset >= page.count) {
+      throw notFound('The requested page is beyond the available result range.', {
+        reason: 'page_out_of_range',
+      });
+    }
+
+    const expected = Math.min(appliedLimit, page.count - offset);
+    const fromFirst = Math.min(expected, MAX_DISCOVERY_LIMIT - start);
+    const records = page.results.slice(start, start + fromFirst);
+    if (records.length < fromFirst) {
+      throw serviceUnavailable('The Project Gutenberg catalog returned an incomplete page.', {
+        reason: CATALOG_UNAVAILABLE,
+        ...ctx.recoveryFor(CATALOG_UNAVAILABLE),
+      });
+    }
+    const needed = expected - fromFirst;
+    if (needed > 0) {
+      const changed = () =>
+        serviceUnavailable('The Project Gutenberg catalog changed between pages.', {
+          reason: CATALOG_UNAVAILABLE,
+          ...ctx.recoveryFor(CATALOG_UNAVAILABLE),
+        });
+      const next = await this.fetchPage(
+        { ...params, page: nativePage + 1 },
+        ctx,
+        deadlineAtMs,
+      ).catch((error: unknown) => {
+        if (
+          !ctx.signal.aborted &&
+          error instanceof McpError &&
+          error.data?.reason === 'page_out_of_range'
+        ) {
+          throw changed();
+        }
+        throw error;
+      });
+      if (next.count !== page.count || next.results.length < needed) {
+        throw changed();
+      }
+      records.push(...next.results.slice(0, needed));
+    }
+    ctx.signal.throwIfAborted();
     return {
-      books,
+      books: records.map(normalizeBook),
       totalCount: page.count,
-      hasMore: page.next !== null,
+      hasMore: offset + appliedLimit < page.count,
       page: pageNumber,
       source: 'live',
       catalogAsOf: null,

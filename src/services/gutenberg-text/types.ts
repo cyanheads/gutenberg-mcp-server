@@ -30,7 +30,12 @@ export interface PassageMatch {
   laterMatches: number;
   /** Matched span in the stored text; differs from the search text across whitespace runs. */
   length: number;
+  /** End of the last listed match, when another page exists. */
+  nextOffset?: number;
   offset: number;
+  /** Ordered starts on the requested match page. */
+  offsets?: number[];
+  offsetsTruncated?: boolean;
 }
 
 /** Result of chunking a cached text. */

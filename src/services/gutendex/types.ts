@@ -102,6 +102,8 @@ export interface SearchParams {
   languages?: string[] | undefined;
   /** Mirror-only: literal Library of Congress Classification prefixes. */
   lcc?: string[] | undefined;
+  /** Requested number per page, before applying the catalog cap. */
+  limit?: number | undefined;
   /** Mirror-only: exact catalog media type values. */
   media_type?: string[] | undefined;
   mime_type?: string | undefined;
@@ -236,6 +238,18 @@ export function normalizeSearchParams(params: SearchParams): SearchParams {
     sort: params.sort ?? 'popular',
     page: params.page ?? 1,
   };
+}
+
+/** Both sources use this cap, which is also Gutendex's native page size. */
+export const MAX_DISCOVERY_LIMIT = 32;
+
+/** Default page size for both catalog tools. */
+export const DEFAULT_DISCOVERY_LIMIT = 20;
+
+/** Resolve the caller's page and distinguish the requested size from the applied cap. */
+export function discoveryWindow({ limit = DEFAULT_DISCOVERY_LIMIT, page = 1 }: SearchParams) {
+  const appliedLimit = Math.min(limit, MAX_DISCOVERY_LIMIT);
+  return { requestedLimit: limit, appliedLimit, offset: (page - 1) * appliedLimit };
 }
 
 /**

@@ -564,7 +564,7 @@ describe('GutenbergTextService — mirror ladder', () => {
   it('does not serve an entry cached under the previous text key', async () => {
     http.route({ match: RESOLVED_URL, respond: () => new Response(MIRROR_FILE) });
     const ctx = createMockContext({ errors: gutenbergGetText.errors });
-    await ctx.state.set(`gutenberg/text/v3/${BOOK_ID}`, {
+    await ctx.state.set(`gutenberg/text/v4/${BOOK_ID}`, {
       text: 'text from the previous processing version',
       sourceFormat: 'text/plain; charset=utf-8',
       title: book.title,
@@ -703,7 +703,7 @@ describe('GutenbergTextService — mirror ladder', () => {
     const entry = await makeService().fetchAndCacheText(book, BOOK_ID, ctx);
     expect(entry.text).toBe('It is a truth universally acknowledged.');
     expect(warning.mock.calls).toEqual([
-      ['Cache write failed', { cacheKey: `gutenberg/text/v4/${BOOK_ID}` }],
+      ['Cache write failed', { cacheKey: `gutenberg/text/v5/${BOOK_ID}` }],
     ]);
   });
 });
@@ -2152,6 +2152,41 @@ describe('GutenbergTextService — line breaks on the HTML path', () => {
         'Beloved, from thy side,',
         '',
         'Ah yet, I pray thee, deem not, Sweet,',
+      ].join('\n'),
+    );
+  });
+
+  it('keeps ordinary div paragraphs outside stanzas and nested inline verse text', async () => {
+    const html =
+      '<div class="unstanza"><div class="verse">One <i>line</i>.</div><div class="verse">Another paragraph.</div></div>';
+    expect(await storedHtml(html)).toBe('\n\nOne line.\n\nAnother paragraph.\n\n');
+  });
+
+  it('reads verse divs with single line breaks across indented and adjacent tags', async () => {
+    const html = [
+      '<p>*** START OF THE PROJECT GUTENBERG EBOOK POEMS ***</p>',
+      '<div class="poetry-container"><div class="poetry"><div class="accent stanza">',
+      '    <div class="indent0\tverse"><i>Heroic saint! Bright sufferer! Thou dost lend</i></div>',
+      '    <div class="verse indent2"> To science a new glory. Midst the press </div><div class="verse indent2">Of boasters, all thy meek-eyed fame confess,</div>',
+      '    <div class="verse indent0">And worldlings thine unworldliness commend.</div>',
+      '</div><div class="stanza">',
+      '    <div class="verse indent0">Shine on, pure spirit! Though we see thee not,</div>',
+      '</div></div></div><p>Following prose.</p>',
+      '<div class="verse">An ordinary div.</div>',
+      '<p>*** END OF THE PROJECT GUTENBERG EBOOK POEMS ***</p>',
+    ].join('\r\n');
+    expect(await storedHtml(html)).toBe(
+      [
+        'Heroic saint! Bright sufferer! Thou dost lend',
+        ' To science a new glory. Midst the press ',
+        'Of boasters, all thy meek-eyed fame confess,',
+        'And worldlings thine unworldliness commend.',
+        '',
+        'Shine on, pure spirit! Though we see thee not,',
+        '',
+        'Following prose.',
+        '',
+        'An ordinary div.',
       ].join('\n'),
     );
   });

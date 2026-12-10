@@ -8,7 +8,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { getGutendexService } from '@/services/gutendex/gutendex-service.js';
-import { normalizeSearchParams } from '@/services/gutendex/types.js';
+import { discoveryWindow, normalizeSearchParams } from '@/services/gutendex/types.js';
 import {
   catalogAsOfSchema,
   catalogProvenanceTrailer,
@@ -19,6 +19,7 @@ import {
 import {
   discoveryCriteria,
   discoveryFilters,
+  discoveryLimit,
   discoveryNotice,
   LANGUAGE_CODE_MESSAGE,
   mirrorSearchFilters,
@@ -92,11 +93,14 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
       .positive()
       .default(1)
       .describe(
-        'Page number for paginated results (1-indexed). Each page returns up to 32 books. Use totalCount to determine total pages.',
+        'One-indexed page at the applied limit. Keep the filters and limit fixed between pages.',
       ),
+    limit: discoveryLimit,
   }),
 
   output: z.object({
+    requestedLimit: z.number().describe('Positive integral book limit requested before capping.'),
+    appliedLimit: z.number().describe('Book limit applied locally, at most 32.'),
     books: z
       .array(
         z
@@ -145,7 +149,11 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
           .describe('Book entry.'),
       )
       .describe('Matching books, ordered by the sort parameter.'),
-    totalCount: z.number().describe('Total number of books matching the query across all pages.'),
+    totalCount: z
+      .number()
+      .describe(
+        'Number of known matches across all pages. Check the notice for partial RDF coverage.',
+      ),
     page: z.number().describe('Current page number.'),
     hasMore: z.boolean().describe('True if there are additional pages of results.'),
   }),
@@ -163,7 +171,7 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
       .string()
       .optional()
       .describe(
-        'Actionable guidance for an empty selection, or a caveat that the live catalog checked author_year_start and author_year_end separately. The caveat can accompany results.',
+        'Guidance for empty selections, partial RDF coverage, or live catalog limitations.',
       ),
   },
   enrichmentTrailer: {
@@ -204,14 +212,14 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The requested page number is past the last page of results for this query.',
       recovery:
-        'Request a page within the available range, or restart at page 1. The first page reports totalCount — divide it by the page size (32) to find the last page.',
+        'Repeat the same search at page 1. Divide totalCount by appliedLimit and round up to find the last page. Keep the same limit and filters.',
     },
     {
       reason: 'catalog_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The Project Gutenberg catalog did not answer, or returned an unreadable page, within the time this server allows for one search.',
+      when: 'The Project Gutenberg catalog did not answer within the search deadline, returned an unreadable or incomplete page, or changed while the search was paging.',
       recovery:
-        'The catalog is unreachable or too slow right now. Retry later; if it keeps failing, the catalog service itself is degraded and a different query will not help.',
+        'Retry the same search. If it keeps failing, ask the server operator to check the catalog or initialize the local mirror.',
       retryable: true,
       thrownBy: 'service',
     },
@@ -270,7 +278,10 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
     if (result.source === 'mirror' || result.source === 'live')
       ctx.enrich({ catalogSource: result.source, catalogAsOf: result.catalogAsOf });
 
+    const { requestedLimit, appliedLimit } = discoveryWindow(criteria);
     return {
+      requestedLimit,
+      appliedLimit,
       books: result.books.map((b) => ({
         id: b.id,
         title: b.title,
@@ -295,6 +306,9 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
       `**${result.totalCount.toLocaleString()} books found** (page ${result.page}${result.hasMore ? ', more available' : ''})`,
     );
     lines.push('');
+    lines.push(
+      `Requested limit: ${result.requestedLimit.toLocaleString()} | Applied limit: ${result.appliedLimit.toLocaleString()}`,
+    );
     for (const book of result.books) {
       const authorStr =
         book.authors.length > 0
@@ -323,7 +337,9 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
     }
     if (result.hasMore) {
       lines.push('');
-      lines.push(`_More results available — use page=${result.page + 1} for the next page._`);
+      lines.push(
+        `_More results available. Use page=${result.page + 1} with the same limit and filters._`,
+      );
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

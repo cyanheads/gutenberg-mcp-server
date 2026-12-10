@@ -21,7 +21,7 @@ const EXIT = { ok: 0, failed: 1, usage: 2 } as const;
 const USAGE = `Usage: gutenberg-mcp-server mirror <init|refresh|verify>
 
   init     Harvest the full Project Gutenberg catalog into the local mirror. An interrupted run resumes.
-  refresh  Re-harvest when the bulk RDF archive has been rebuilt; does nothing when it has not.
+  refresh  Re-harvest when the archive has been rebuilt or the current mirror still needs RDF metadata.
   verify   Report the row count, sync state, and SQLite integrity. Exits 1 when no mirror exists or the integrity check fails.
 
 The mirror is GUTENBERG_MIRROR_PATH, or $XDG_DATA_HOME/gutenberg-mcp-server/gutenberg-catalog.sqlite (~/.local/share when XDG_DATA_HOME is unset, empty, or relative).
@@ -82,7 +82,7 @@ const ACTIONS = {
 
   /**
    * Project Gutenberg rebuilds the archive daily and publishes no delta feed: an
-   * unchanged archive costs one HEAD, a rebuilt one a full re-harvest. The mirror keeps
+   * unchanged archive costs one HEAD once its RDF metadata has been inspected. The mirror keeps
    * serving throughout, since readiness keys off the last completed sync.
    */
   async refresh(service: CatalogMirrorService): Promise<number> {
@@ -91,7 +91,7 @@ const ACTIONS = {
     const result = await runSync(service, 'refresh');
     process.stdout.write(
       result.pagesFetched === 0
-        ? 'Archive unchanged since the last sync — nothing to harvest.\n'
+        ? 'No catalog harvest needed for the available archive.\n'
         : `Done — ${count(result.recordsApplied)} records applied, ${count(result.tombstonesApplied)} removed, ${count(result.total)} books in the mirror.\n`,
     );
     const after = await service.status();

@@ -262,7 +262,7 @@ describe('mirror subcommand — lifecycle', { timeout: RUN_TIMEOUT_MS }, () => {
     expect(run.code).toBe(0);
     expect(archive.heads).toBe(heads + 1);
     expect(archive.gets).toBe(gets);
-    expect(run.stdout).toContain('Archive unchanged since the last sync');
+    expect(run.stdout).toContain('No catalog harvest needed for the available archive.');
   });
 
   it('verify exits 1 when the integrity check fails', async () => {

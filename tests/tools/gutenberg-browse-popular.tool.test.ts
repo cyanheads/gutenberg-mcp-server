@@ -66,7 +66,7 @@ describe('gutenbergBrowsePopular', () => {
       mockGutendexService.searchBooks.mockResolvedValue({
         source: 'mirror',
         catalogAsOf: '2026-11-15T15:40:13.000Z',
-        books: Array.from({ length: 32 }, (_, i) => ({
+        books: Array.from({ length: limit }, (_, i) => ({
           ...makeBook(i + 1),
           media_type: 'Sound',
           lcc: ['PS'],
@@ -107,13 +107,14 @@ describe('gutenbergBrowsePopular', () => {
             media_type: ['Sound'],
             lcc: ['PS'],
             sort: 'popular',
-            page: limit === 32 ? 2 : 1,
+            page: 2,
+            limit,
           },
         },
       });
       const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
       expect(text).toContain('text/');
-      expect(text).toContain(`"page":${limit === 32 ? 2 : 1}`);
+      expect(text).toContain('"page":2');
       const parsed = readBack(contentText(result));
       expect(parsed.text).toContain('Media: Sound | LCC: PS');
       expect(parsed.text).toContain(
@@ -240,7 +241,7 @@ describe('gutenbergBrowsePopular', () => {
   );
 
   it('returns the top N books ordered by popularity', async () => {
-    const allBooks = Array.from({ length: 32 }, (_, i) => makeBook(i + 1));
+    const allBooks = Array.from({ length: 5 }, (_, i) => makeBook(i + 1));
     mockGutendexService.searchBooks.mockResolvedValue({
       source: 'live',
       catalogAsOf: null,
@@ -260,7 +261,7 @@ describe('gutenbergBrowsePopular', () => {
   });
 
   it('discloses truncation when the catalog holds more than the returned page', async () => {
-    const allBooks = Array.from({ length: 32 }, (_, i) => makeBook(i + 1));
+    const allBooks = Array.from({ length: 5 }, (_, i) => makeBook(i + 1));
     mockGutendexService.searchBooks.mockResolvedValue({
       source: 'live',
       catalogAsOf: null,
@@ -304,7 +305,7 @@ describe('gutenbergBrowsePopular', () => {
   });
 
   it('applies limit default of 20', async () => {
-    const allBooks = Array.from({ length: 32 }, (_, i) => makeBook(i + 1));
+    const allBooks = Array.from({ length: 20 }, (_, i) => makeBook(i + 1));
     mockGutendexService.searchBooks.mockResolvedValue({
       source: 'live',
       catalogAsOf: null,
@@ -430,7 +431,7 @@ describe('gutenbergBrowsePopular', () => {
     const trailer = gutenbergBrowsePopular.enrichmentTrailer;
 
     it('renders each truncation field as a readable line', () => {
-      expect(trailer?.truncated?.render?.(true)).toContain('more matching books');
+      expect(trailer?.truncated?.render?.(true)).toContain('More known matches');
       expect(trailer?.shown?.render?.(3)).toContain('3');
       const capLine = trailer?.cap?.render?.(3);
       expect(capLine).toContain('3');
@@ -453,8 +454,8 @@ describe('gutenbergBrowsePopular', () => {
       // store, so a value-blind render would fire the truncation sentence on
       // exactly the complete responses it does not describe.
       const line = trailer?.truncated?.render?.(false);
-      expect(line).not.toContain('more matching books');
-      expect(line).toMatch(/complete/i);
+      expect(line).not.toContain('More known matches');
+      expect(line).toBe('All counted matches are shown here.');
     });
   });
 
@@ -575,8 +576,8 @@ describe('gutenbergBrowsePopular — enrichment on both surfaces', () => {
 
     const text = allText(await runToolContract(gutenbergBrowsePopular, { limit: 32 }));
 
-    expect(text).not.toContain('more matching books');
-    expect(text).toMatch(/complete/i);
+    expect(text).not.toContain('More known matches');
+    expect(text).toContain('All counted matches are shown here.');
     expect(text).toContain(
       'Returned the top 1 by downloads in the last 30 days (source snapshot).',
     );
@@ -586,7 +587,7 @@ describe('gutenbergBrowsePopular — enrichment on both surfaces', () => {
     mockGutendexService.searchBooks.mockResolvedValue({
       source: 'live',
       catalogAsOf: null,
-      books: Array.from({ length: 32 }, (_, i) => makeBook(i + 1)),
+      books: Array.from({ length: 5 }, (_, i) => makeBook(i + 1)),
       totalCount: 65000,
       hasMore: true,
       page: 1,
@@ -601,7 +602,7 @@ describe('gutenbergBrowsePopular — enrichment on both surfaces', () => {
     expect(structured.shown).toBe(5);
     expect(structured.cap).toBe(5);
     expect(structured.truncationCeiling).toBe(makeBook(5).download_count);
-    expect(text).toContain('more matching books');
+    expect(text).toContain('More known matches');
     expect(text).toContain('gutenberg_search_books');
   });
 });
@@ -642,7 +643,7 @@ describe('gutenbergBrowsePopular — content[] reads back as structuredContent',
       const authors = book.authors.map((a) => `${a.name} (${a.birth_year ?? '?'}–${a.death_year})`);
       return `[${book.id}] ${book.title} — ${authors.join(', ') || 'Unknown'}\nLang: ${book.languages.join(', ')} | Downloads in the last 30 days (source snapshot): ${book.download_count.toLocaleString()} | Plain text: Yes | Readable: Yes\nMedia: ${book.media_type} | LCC: ${book.lcc === null ? 'Not available' : book.lcc.join('; ') || 'None'}`;
     });
-    return `Top ${books.length} of ${books.length} books in catalog\n\nRequested limit: 32 | Applied limit: 32\n\n${items.join('\n')}`;
+    return `Top ${books.length} of ${books.length} known matches\n\nRequested limit: 32 | Applied limit: 32\n\n${items.join('\n')}`;
   }
 
   const active = { name: ACTIVE_MARKDOWN, birth_year: 1775, death_year: 1817 };
@@ -709,12 +710,12 @@ describe('gutenbergBrowsePopular — content[] reads back as structuredContent',
   });
 
   describe('criteria and continuation trailers', () => {
-    const matches = (count: number) => ({
+    const matches = (count: number, returned = count) => ({
       source: 'live',
       catalogAsOf: null,
-      books: Array.from({ length: 2 }, (_, i) => makeBook(i + 1)),
+      books: Array.from({ length: returned }, (_, i) => makeBook(i + 1)),
       totalCount: count,
-      hasMore: false,
+      hasMore: count > returned,
       page: 1,
     });
     const paragraphOf = (markdown: string, start: string) =>
@@ -744,7 +745,7 @@ describe('gutenbergBrowsePopular — content[] reads back as structuredContent',
     });
 
     it('parses the continuation span back to the executable arguments', async () => {
-      mockGutendexService.searchBooks.mockResolvedValue(matches(5));
+      mockGutendexService.searchBooks.mockResolvedValue(matches(5, 1));
       const result = await runToolContract(gutenbergBrowsePopular, {
         topic: '"Terra Nova"',
         limit: 1,
@@ -753,21 +754,22 @@ describe('gutenbergBrowsePopular — content[] reads back as structuredContent',
         continuation: { tool: string; arguments: Record<string, unknown> };
       };
       const json = String.raw`{"topic":"\"Terra Nova\"","sort":"popular","page":1}`;
+      const nextJson = String.raw`{"topic":"\"Terra Nova\"","sort":"popular","page":2,"limit":1}`;
 
       expect(continuation).toEqual({
         tool: 'gutenberg_search_books',
-        arguments: { topic: '"Terra Nova"', sort: 'popular', page: 1 },
+        arguments: { topic: '"Terra Nova"', sort: 'popular', page: 2, limit: 1 },
       });
       const doc = readBack(contentText(result));
-      expect(doc.codeSpans).toEqual([json, json]);
+      expect(doc.codeSpans).toEqual([json, nextJson]);
       expect(JSON.parse(doc.codeSpans[1]!)).toEqual(continuation.arguments);
       expect(paragraphOf(contentText(result), 'Browse criteria: ')).toContain(
-        `\nContinue with gutenberg_search_books ${json}. Page 1 repeats the first page when the browse cap leaves unseen books on it.\n`,
+        `\nContinue with gutenberg_search_books ${nextJson}.\n`,
       );
     });
 
     it('holds any caller text in spans that parse back to both structured values', async () => {
-      mockGutendexService.searchBooks.mockResolvedValue(matches(5));
+      mockGutendexService.searchBooks.mockResolvedValue(matches(5, 1));
       await fc.assert(
         fc.asyncProperty(hostileText, hostileLine, async (topic, mime_type) => {
           const result = await runToolContract(gutenbergBrowsePopular, {

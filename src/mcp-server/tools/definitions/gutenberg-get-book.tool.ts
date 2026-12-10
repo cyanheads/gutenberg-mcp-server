@@ -37,6 +37,7 @@ export const gutenbergGetBook = tool('gutenberg_get_book', {
   description:
     'Fetch Project Gutenberg metadata by book ID: titles, author names and aliases, translators, editors, contributor credits, edition notes, release date, imprint, reading ease, table of contents, subjects, classification, and available formats. Use is_readable before gutenberg_get_text.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  inputAliases: { book_id: 'id' },
 
   input: z.object({
     id: z

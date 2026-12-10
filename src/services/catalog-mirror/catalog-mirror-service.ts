@@ -14,7 +14,9 @@
  * @module services/catalog-mirror/catalog-mirror-service
  */
 
-import { McpError } from '@cyanheads/mcp-ts-core/errors';
+import { createReadStream } from 'node:fs';
+import { resolve } from 'node:path';
+import { conflict, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
   defineMirror,
   type Mirror,
@@ -23,6 +25,7 @@ import {
   type QueryOptions,
   type SqlValue,
   type SyncContext,
+  type SyncLease,
   type SyncPage,
   sqliteMirrorStore,
 } from '@cyanheads/mcp-ts-core/mirror';
@@ -30,6 +33,7 @@ import { schedulerService } from '@cyanheads/mcp-ts-core/utils';
 import type { ServerConfig } from '@/config/server-config.js';
 import {
   type Book,
+  discoveryWindow,
   foldCatalogPhrase,
   foldCatalogText,
   normalizeSearchParams,
@@ -40,13 +44,16 @@ import {
   CATALOG_TABLE,
   type CatalogBookRow,
   catalogStoreSpec,
+  hasUninspectedRdf,
   rowFromBook,
 } from './catalog-mirror-store.js';
 import {
-  catalogArchiveUrl,
-  readArchiveTimestamp,
-  streamCatalogArchive,
-} from './rdf-archive-stream.js';
+  type CheckArchiveLease,
+  discardCatalogArchive,
+  prepareCatalogArchive,
+  readArchiveMetadata,
+} from './rdf-archive-download.js';
+import { catalogArchiveUrl, streamCatalogArchive } from './rdf-archive-stream.js';
 import { parseBookRdf } from './rdf-book-parser.js';
 
 /** Stable mirror name used in framework logs and telemetry. */
@@ -66,6 +73,8 @@ const REFRESH_JOB_ID = 'gutenberg-catalog-mirror-refresh';
 /** Result of a hydrated mirror query. */
 export interface CatalogQueryResult {
   books: Book[];
+  /** Some rows have not been checked for metadata required by the active filters. */
+  partialCoverage?: true;
   /** Total matches before `limit` / `offset`. */
   total: number;
 }
@@ -77,7 +86,7 @@ export interface CatalogMirrorReport {
    * than {@link MirrorStatus}, which does not carry the volatile cursor.
    */
   cursor: string | undefined;
-  /** `PRAGMA integrity_check` + `quick_check` outcome. */
+  /** SQLite and FTS integrity outcome. */
   integrity: { ok: boolean; results: string[] };
   /** Rows currently stored. */
   rows: number;
@@ -85,15 +94,15 @@ export interface CatalogMirrorReport {
 }
 
 /**
- * Entries to skip when resuming, from a persisted `<timestamp>|<position>` cursor.
+ * Entries to skip when resuming, from a persisted `<representation>|<position>` cursor.
  * A cursor recorded against a different archive rebuild is discarded: positions do not
  * survive a repack, and re-reading from the top is cheaper than a silent gap.
  */
-function resumePosition(cursor: string | undefined, archiveStamp: string): number {
-  if (cursor === undefined) return 0;
+function resumePosition(cursor: string | undefined, identity: string | undefined): number {
+  if (cursor === undefined || identity === undefined) return 0;
   const separator = cursor.lastIndexOf('|');
-  if (separator === -1 || cursor.slice(0, separator) !== archiveStamp) return 0;
-  const position = Number.parseInt(cursor.slice(separator + 1), 10);
+  if (separator === -1 || cursor.slice(0, separator) !== identity) return 0;
+  const position = Number(cursor.slice(separator + 1));
   return Number.isSafeInteger(position) && position > 0 ? position : 0;
 }
 
@@ -105,15 +114,47 @@ function foldedTerms(text: string): string {
 export class CatalogMirrorService {
   readonly mirror: Mirror;
   private readonly archiveUrl: string;
+  private readonly archivePath: string;
   private readonly pageSize: number;
 
   constructor(serverConfig: ServerConfig, options: { pageSize?: number } = {}) {
     this.archiveUrl = catalogArchiveUrl(serverConfig.gutenbergTextBaseUrl);
+    this.archivePath = `${resolve(serverConfig.mirrorPath)}.rdf-files.tar.bz2.part`;
     this.pageSize = options.pageSize ?? PAGE_SIZE;
+    const store = sqliteMirrorStore(catalogStoreSpec(serverConfig.mirrorPath));
+    const leases = store.syncLease;
+    if (!leases) throw new Error('The catalog mirror spool requires a SQLite sync lease.');
+    let lease: SyncLease | undefined;
+    let checkAtMs = 0;
+    // Observe the runner's lease rather than claiming a separate lock for the spool.
+    store.syncLease = {
+      ...leases,
+      async claim(owner, ttlMs) {
+        const startedAtMs = Date.now();
+        lease = await leases.claim(owner, ttlMs);
+        checkAtMs = startedAtMs + ttlMs / 3;
+        return lease;
+      },
+      async release(current) {
+        lease = undefined;
+        await leases.release(current);
+      },
+    };
+    const checkLease = async () => {
+      const now = Date.now();
+      if (lease && now < checkAtMs) return;
+      if (!lease || !(await leases.renew(lease))) {
+        throw conflict('Catalog archive download lost the mirror sync lease.', {
+          reason: 'sync_lease_lost',
+        });
+      }
+      // A local proof expires well before another process can take over the renewed lease.
+      checkAtMs = now + lease.ttlMs / 3;
+    };
     this.mirror = defineMirror({
       name: MIRROR_NAME,
-      store: sqliteMirrorStore(catalogStoreSpec(serverConfig.mirrorPath)),
-      sync: (ctx) => this.harvest(ctx),
+      store,
+      sync: (ctx) => this.harvest(ctx, checkLease),
     });
   }
 
@@ -189,7 +230,7 @@ export class CatalogMirrorService {
     );
   }
 
-  /** Complete discovery: identical predicates drive totals and the selected page. */
+  /** Identical predicates drive observed totals and the selected page. */
   async searchBooks(input: SearchParams): Promise<CatalogQueryResult> {
     const params = normalizeSearchParams(input);
     if (params.ids?.length === 0) return { books: [], total: 0 };
@@ -317,14 +358,21 @@ export class CatalogMirrorService {
           ? 'id DESC'
           : 'download_count DESC, id ASC';
     const db = await this.mirror.raw();
+    const { appliedLimit, offset } = discoveryWindow(params);
     return db.transaction(() => {
       const { total } = db
         .prepare<{ total: number }>(`SELECT COUNT(*) AS total FROM books${where}`)
         .get(...values) as { total: number };
       const rows = db
-        .prepare<CatalogBookRow>(`SELECT * FROM books${where} ORDER BY ${order} LIMIT 32 OFFSET ?`)
-        .all(...values, ((params.page ?? 1) - 1) * 32);
-      return { books: rows.map(bookFromRow), total };
+        .prepare<CatalogBookRow>(`SELECT * FROM books${where} ORDER BY ${order} LIMIT ? OFFSET ?`)
+        .all(...values, appliedLimit, Math.min(offset, Number.MAX_SAFE_INTEGER));
+      const usesRdf =
+        params.query || params.author || params.contributor || params.contents || params.lcc;
+      return {
+        books: rows.map(bookFromRow),
+        total,
+        ...(usesRdf && hasUninspectedRdf(db) && { partialCoverage: true as const }),
+      };
     });
   }
 
@@ -332,35 +380,52 @@ export class CatalogMirrorService {
    * The ingester: stream the bulk RDF archive, parse each per-book document, and yield
    * pages of rows.
    *
-   * `cursor` is `<archive timestamp>|<entries consumed>`. Archive order is stable for a
+   * `cursor` is `<representation identity>|<entries consumed>`. Archive order is stable for a
    * given rebuild but is not sorted, so position is the only usable resume key — and it
-   * is only valid against the rebuild it was recorded from, which is why the timestamp
+   * is only valid against the rebuild it was recorded from, which is why the identity
    * travels with it. Resuming against a newer archive discards the position and re-reads
-   * from the top rather than skipping entries whose contents have shifted. The download
-   * always restarts either way: a bzip2 stream has no seekable index.
+   * from the top rather than skipping entries whose contents have shifted.
    *
    * `checkpoint` is the archive's own `Last-Modified`. Project Gutenberg rebuilds the
-   * archive daily; a refresh against an unchanged archive has nothing to harvest and
-   * costs one HEAD request. It advances only on the final page, so an interrupted run
+   * archive daily; a refresh against an unchanged archive costs one HEAD unless rows
+   * still need their RDF fields or a repair is in progress. It advances only on the final page, so an interrupted run
    * never leaves the mirror claiming to hold an archive it did not finish reading.
    */
-  private async *harvest({
-    mode,
-    cursor,
-    checkpoint,
-    signal,
-  }: SyncContext): AsyncGenerator<SyncPage> {
-    const archiveStamp = (await readArchiveTimestamp(this.archiveUrl, signal)) ?? '';
+  private async *harvest(
+    { mode, cursor, checkpoint, signal }: SyncContext,
+    checkLease: CheckArchiveLease,
+  ): AsyncGenerator<SyncPage> {
+    const head = await readArchiveMetadata(this.archiveUrl, signal);
     if (
       mode === 'refresh' &&
       checkpoint !== undefined &&
-      archiveStamp !== '' &&
-      archiveStamp <= checkpoint
+      head.stamp !== undefined &&
+      (head.stamp < checkpoint ||
+        (head.stamp === checkpoint &&
+          cursor === undefined &&
+          !hasUninspectedRdf(await this.mirror.raw())))
     ) {
       return;
     }
+    const archive = await prepareCatalogArchive(
+      this.archiveUrl,
+      this.archivePath,
+      head,
+      signal,
+      checkLease,
+    );
+    if (
+      mode === 'refresh' &&
+      checkpoint !== undefined &&
+      archive.stamp !== undefined &&
+      archive.stamp < checkpoint
+    ) {
+      await checkLease();
+      discardCatalogArchive(archive.path, signal);
+      return;
+    }
+    const skip = resumePosition(cursor, archive.identity);
 
-    const skip = resumePosition(cursor, archiveStamp);
     /**
      * Tombstones need the complete set of IDs this archive carries, which a resumed run
      * does not have — its earlier entries were consumed by the interrupted run. Only a
@@ -370,24 +435,42 @@ export class CatalogMirrorService {
     const seen = skip === 0 ? new Set<number>() : null;
     let records: CatalogBookRow[] = [];
 
-    for await (const entry of streamCatalogArchive(this.archiveUrl, signal, skip)) {
-      const book = parseBookRdf(entry.xml, entry.id);
-      if (book !== null) {
-        seen?.add(entry.id);
-        records.push(rowFromBook(book));
+    try {
+      for await (const entry of streamCatalogArchive(
+        createReadStream(archive.path),
+        signal,
+        skip,
+      )) {
+        const book = parseBookRdf(entry.xml, entry.id);
+        if (book !== null) {
+          seen?.add(entry.id);
+          records.push(rowFromBook(book));
+        }
+        if (records.length >= this.pageSize) {
+          yield {
+            records,
+            cursor:
+              archive.identity === undefined ? undefined : `${archive.identity}|${entry.index + 1}`,
+          };
+          records = [];
+        }
       }
-      if (records.length >= this.pageSize) {
-        yield { records, cursor: `${archiveStamp}|${entry.index + 1}` };
-        records = [];
-      }
+    } catch (error) {
+      signal.throwIfAborted();
+      // A corrupt spool cannot be repaired by another attempt against the same file.
+      await checkLease();
+      discardCatalogArchive(archive.path, signal);
+      throw error;
     }
 
     yield {
       records,
       tombstones: seen === null ? [] : await this.staleIds(seen),
       cursor: undefined,
-      ...(archiveStamp !== '' && { checkpoint: archiveStamp }),
+      ...(archive.stamp !== undefined && { checkpoint: archive.stamp }),
     };
+    await checkLease();
+    discardCatalogArchive(archive.path, signal);
   }
 
   /** IDs the mirror still holds that the archive no longer carries — books withdrawn upstream. */

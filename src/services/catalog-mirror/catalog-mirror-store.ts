@@ -11,7 +11,7 @@
  * @module services/catalog-mirror/catalog-mirror-store
  */
 
-import type { MirrorRow, SqliteMirrorStoreSpec } from '@cyanheads/mcp-ts-core/mirror';
+import type { MirrorRow, SqliteHandle, SqliteMirrorStoreSpec } from '@cyanheads/mcp-ts-core/mirror';
 import {
   type Book,
   type Contributor,
@@ -53,6 +53,13 @@ const RDF_METADATA_COLUMNS = {
   release_date: 'TEXT',
   source_imprint: 'TEXT',
 } as const;
+
+/** SQL NULL means the row predates RDF metadata inspection. Serialized empty lists are covered. */
+export function hasUninspectedRdf(db: SqliteHandle): boolean {
+  return (
+    db.prepare('SELECT id FROM books WHERE author_aliases IS NULL LIMIT 1').get() !== undefined
+  );
+}
 
 /** Separator joining a list's values in a flattened FTS column. */
 const FLATTEN_SEPARATOR = '\n';
@@ -118,7 +125,7 @@ export function catalogStoreSpec(path: string): SqliteMirrorStoreSpec {
     path,
     table: CATALOG_TABLE,
     primaryKey: 'id',
-    version: 6,
+    version: 7,
     migrations: [
       {
         version: 2,
@@ -284,6 +291,14 @@ export function catalogStoreSpec(path: string): SqliteMirrorStoreSpec {
           for (const [name, type] of Object.entries(RDF_METADATA_COLUMNS)) {
             if (!existing.has(name)) db.exec(`ALTER TABLE books ADD COLUMN ${name} ${type}`);
           }
+        },
+      },
+      {
+        version: 7,
+        up(db) {
+          db.exec(
+            'CREATE INDEX IF NOT EXISTS books_uninspected_rdf ON books(id) WHERE author_aliases IS NULL',
+          );
         },
       },
     ],

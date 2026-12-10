@@ -17,8 +17,6 @@ export default mergeConfig(
   defineConfig({
     resolve: { alias },
     test: {
-      // Vitest's fork watchdog requires ChildProcess.channel.unref(), unavailable in Bun.
-      ...(process.versions.bun && { pool: 'threads' as const }),
       projects: [
         {
           extends: true,

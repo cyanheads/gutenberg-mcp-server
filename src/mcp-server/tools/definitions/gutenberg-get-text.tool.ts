@@ -9,6 +9,7 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
   getGutenbergTextService,
+  MATCH_PAGE_SIZE,
   READING_UPSTREAM_BUDGET_MS,
 } from '@/services/gutenberg-text/gutenberg-text-service.js';
 import type { PassageMatch } from '@/services/gutenberg-text/types.js';
@@ -19,6 +20,7 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
   description:
     'Retrieve the plain-text content of a Project Gutenberg book, stripped of the standard license header and footer. Front matter such as producer credits, the title page, contents, and prefaces stays in the text. For long works — novels routinely run 500KB–2MB — use offset and limit to read in chunks rather than fetching the whole book at once, or pass find to jump to a known passage without paging. The response reports totalChars and remainingChars for reliable pagination. Prefers UTF-8 plain text; falls back to an HTML edition converted to text; refuses audio books (media_type "Sound") with a clear error.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  inputAliases: { book_id: 'id' },
 
   input: z.object({
     id: z
@@ -50,6 +52,12 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
       .optional()
       .describe(
         'A passage to locate instead of paging to it: the response starts at the first occurrence at or after offset and adds match, and an absent passage fails with passage_not_found rather than returning other text. Matching ignores letter case and whitespace around find. Any run of spaces, tabs, or line breaks matches any other such run, so a hard-wrapped line still matches. Straight and curly quotes match each other. Accents count: "cafe" does not match "café". Everything else is literal, with no wildcards or patterns, so an italic word stored as _word_ needs its underscores. A blank find is an ordinary read.',
+      ),
+    all_matches: z
+      .boolean()
+      .optional()
+      .describe(
+        `With a nonblank find, return up to ${MATCH_PAGE_SIZE} non-overlapping match offsets from the requested offset, including the first match. When offsetsTruncated is true, repeat the same find with all_matches: true and offset = match.nextOffset. laterMatches still counts every occurrence after the first match in this search. Ignored on an ordinary read.`,
       ),
   }),
 
@@ -105,7 +113,23 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
         laterMatches: z
           .number()
           .describe(
-            'Non-overlapping occurrences after this one. While above 0, repeat the same find with offset = match.offset + match.length for the next.',
+            'Non-overlapping occurrences after this one. For a single-match call, repeat the same find with offset = match.offset + match.length for the next match.',
+          ),
+        offsets: z
+          .array(z.number())
+          .optional()
+          .describe(
+            `Up to ${MATCH_PAGE_SIZE} non-overlapping match starts, in order from match.offset. Present only with all_matches and a nonblank find.`,
+          ),
+        offsetsTruncated: z
+          .boolean()
+          .optional()
+          .describe('Whether further matches follow the last listed offset. Present with offsets.'),
+        nextOffset: z
+          .number()
+          .optional()
+          .describe(
+            'Exclusive end of the last listed match in the stored text. Present when offsetsTruncated is true.',
           ),
       })
       .optional()
@@ -268,7 +292,12 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
     let match: PassageMatch | undefined;
     if (input.find) {
       ctx.signal.throwIfAborted();
-      match = getGutenbergTextService().findPassage(cached, input.find, input.offset);
+      match = getGutenbergTextService().findPassage(
+        cached,
+        input.find,
+        input.offset,
+        input.all_matches,
+      );
       if (!match) {
         throw ctx.fail(
           'passage_not_found',
@@ -321,8 +350,13 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
     );
     lines.push('');
     if (result.match) {
+      const { offset, length, laterMatches, offsets, offsetsTruncated, nextOffset } = result.match;
+      const page = offsets
+        ? ` | Offsets: [${offsets.join(', ')}] | Offsets truncated: ${offsetsTruncated}`
+        : '';
+      const continuation = nextOffset === undefined ? '' : ` | Next offset: ${nextOffset}`;
       lines.push(
-        `**Match:** offset ${result.match.offset.toLocaleString()} | length ${result.match.length.toLocaleString()} | ${result.match.laterMatches.toLocaleString()} later`,
+        `**Match:** offset ${offset.toLocaleString()} | length ${length.toLocaleString()} | ${laterMatches.toLocaleString()} later${page}${continuation}`,
       );
       lines.push('');
     }
@@ -347,7 +381,12 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
       lines.push('_End of book._');
     }
 
-    if (result.match && result.match.laterMatches > 0) {
+    if (result.match?.nextOffset !== undefined) {
+      lines.push('');
+      lines.push(
+        `_Call \`gutenberg_get_text\` again with id=${result.id}, the same find, all_matches=true, and offset=${result.match.nextOffset} for the next match page._`,
+      );
+    } else if (result.match && !result.match.offsets && result.match.laterMatches > 0) {
       lines.push('');
       lines.push(
         `_Call \`gutenberg_get_text\` again with id=${result.id}, the same find, and offset=${result.match.offset + result.match.length} for the next occurrence._`,

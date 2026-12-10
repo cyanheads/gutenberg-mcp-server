@@ -348,7 +348,9 @@ describe('gutenbergSearchBooks', () => {
       code: JsonRpcErrorCode.ValidationError,
       data: {
         reason: 'page_out_of_range',
-        recovery: { hint: expect.stringContaining('within the available range') },
+        recovery: {
+          hint: expect.stringContaining('Divide totalCount by appliedLimit and round up'),
+        },
       },
     });
   });
@@ -392,6 +394,8 @@ describe('gutenbergSearchBooks', () => {
   describe('format()', () => {
     it('renders all key fields: id, title, authors, language, downloads, text flag', () => {
       const output = {
+        requestedLimit: 20,
+        appliedLimit: 20,
         books: [
           {
             id: 1342,
@@ -433,6 +437,8 @@ describe('gutenbergSearchBooks', () => {
         'Young women -- Fiction',
       ];
       const output = {
+        requestedLimit: 20,
+        appliedLimit: 20,
         books: [
           {
             id: 1342,
@@ -462,6 +468,8 @@ describe('gutenbergSearchBooks', () => {
 
     it('appends pagination hint when hasMore is true', () => {
       const output = {
+        requestedLimit: 20,
+        appliedLimit: 20,
         books: [
           {
             id: 1,
@@ -489,6 +497,8 @@ describe('gutenbergSearchBooks', () => {
       // structuredContent carries `subjects: []`; without a line, a content[]-only
       // client cannot tell "no subject headings" from "subjects not reported".
       const output = {
+        requestedLimit: 20,
+        appliedLimit: 20,
         books: [
           {
             id: 12345,
@@ -513,6 +523,8 @@ describe('gutenbergSearchBooks', () => {
 
     it('renders a subjects line for every book when only some have subjects', () => {
       const output = {
+        requestedLimit: 20,
+        appliedLimit: 20,
         books: [
           {
             id: 1,
@@ -552,6 +564,8 @@ describe('gutenbergSearchBooks', () => {
 
     it('renders authors with null years as unknown (?)', () => {
       const output = {
+        requestedLimit: 20,
+        appliedLimit: 20,
         books: [
           {
             id: 999,
@@ -625,6 +639,8 @@ describe('gutenbergSearchBooks — content[] reads back as structuredContent', (
     lcc: null,
   };
   const page = (books: Row[]): SearchOutput => ({
+    requestedLimit: 20,
+    appliedLimit: 20,
     books,
     totalCount: books.length,
     page: 1,
@@ -644,7 +660,7 @@ describe('gutenbergSearchBooks — content[] reads back as structuredContent', (
         `Media: ${book.media_type} | LCC: ${book.lcc === null ? 'Not available' : book.lcc.join('; ') || 'None'}`,
       ];
     });
-    return `${books.length} books found (page 1)\n\n${lines.join('\n')}`;
+    return `${books.length} books found (page 1)\n\nRequested limit: 20 | Applied limit: 20\n${lines.join('\n')}`;
   }
 
   const active = { name: ACTIVE_MARKDOWN, birth_year: 1775, death_year: 1817 };
@@ -810,6 +826,7 @@ describe('gutenbergSearchBooks — content[] reads back as structuredContent', (
       });
       expect(readBack(contentText(result)).blocks.map((block) => block.text)).toEqual([
         '0 books found (page 1)',
+        'Requested limit: 20 | Applied limit: 20',
         'Search criteria: {"query":"*war*","sort":"popular","page":1}',
         notice,
         'Catalog source: mirror\nCatalog as of: null',
@@ -1064,9 +1081,11 @@ describe('gutenbergSearchBooks — live catalog failures', () => {
         data: {
           reason: 'catalog_unavailable',
           recovery: { hint: declared('catalog_unavailable') },
+          retryable: true,
         },
       },
     });
+    expect(JSON.stringify(result.content)).toContain('(reason catalog_unavailable · retryable)');
     for (const leak of ['catalog.test', '://', 'not json', 'JSON', 'Unexpected']) {
       expect(JSON.stringify(result)).not.toContain(leak);
     }

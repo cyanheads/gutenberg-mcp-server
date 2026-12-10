@@ -121,6 +121,9 @@ const CELL_END_TAGS = new Set(['td', 'th', 'tr', 'caption']);
 
 /** The ASCII whitespace HTML defines, leading a text node. */
 const LEADING_ASCII_WHITESPACE = /^[\t\n\f\r ]+/;
+const ASCII_LAYOUT_WHITESPACE = /^[\t\n\f\r ]*$/;
+const STANZA_CLASS = /(?:^|[\t\n\f\r ])stanza(?=$|[\t\n\f\r ])/;
+const VERSE_CLASS = /(?:^|[\t\n\f\r ])verse(?=$|[\t\n\f\r ])/;
 
 /**
  * Tokenize HTML once: references decode once, independently of presentation.
@@ -135,6 +138,8 @@ const LEADING_ASCII_WHITESPACE = /^[\t\n\f\r ]+/;
  * break and indentation, which a browser drops at a line start, so it emits
  * nothing; `&nbsp;` indentation is not ASCII whitespace and stays. Other source
  * whitespace stays as it is, so hard-wrapped prose and cells keep their lines.
+ * Verse divs inside a stanza div share a line boundary. Between them, drop the
+ * markup's whitespace-only nodes while preserving whitespace inside each line.
  */
 function htmlToText(html: string): string {
   const chunks: string[] = [];
@@ -143,13 +148,16 @@ function htmlToText(html: string): string {
   let templateDepth = 0;
   let preDepth = 0;
   let afterBreak = false;
+  let afterVerse = false;
+  /** One flag per open div inside a stanza, including its own opening div. */
+  const stanzaDivs: boolean[] = [];
   let cellsInRow = 0;
   const outerRowCells: number[] = [];
   const cellOpen: boolean[] = [];
   const setCellOpen = (open: boolean) => {
     if (cellOpen.length > 0) cellOpen[cellOpen.length - 1] = open;
   };
-  const rowBoundary = () => {
+  const ensureLineBoundary = () => {
     if (!chunks.at(-1)?.endsWith('\n')) chunks.push('\n');
   };
   /** A `<br>`, or the stray `</br>` a browser also reads as one. */
@@ -157,7 +165,7 @@ function htmlToText(html: string): string {
     chunks.push('\n');
     if (preDepth === 0) afterBreak = true;
   };
-  parser.on('startTag', ({ tagName }) => {
+  parser.on('startTag', ({ tagName, attrs }) => {
     if (excluded) return;
     if (tagName === 'template') {
       templateDepth += 1;
@@ -169,10 +177,22 @@ function htmlToText(html: string): string {
     } else if (tagName === 'br') {
       lineBreak();
     } else if (BLOCK_TAGS.has(tagName)) {
-      chunks.push('\n\n');
+      let verse = false;
+      if (tagName === 'div') {
+        const classes = attrs.find(({ name }) => name === 'class')?.value ?? '';
+        const stanza = STANZA_CLASS.test(classes);
+        verse = !stanza && stanzaDivs.length > 0 && VERSE_CLASS.test(classes);
+        if (stanza || stanzaDivs.length > 0) stanzaDivs.push(verse);
+      }
+      if (verse) {
+        ensureLineBoundary();
+        afterVerse = false;
+      } else {
+        chunks.push('\n\n');
+      }
       if (tagName === 'pre') preDepth += 1;
     } else if (tagName === 'tr' || tagName === 'table') {
-      rowBoundary();
+      ensureLineBoundary();
       if (tagName === 'table') {
         outerRowCells.push(cellsInRow);
         cellOpen.push(false);
@@ -197,10 +217,15 @@ function htmlToText(html: string): string {
       if (tagName === 'template') templateDepth -= 1;
       return;
     }
-    if (tagName === 'tr' || tagName === 'table') rowBoundary();
+    if (tagName === 'tr' || tagName === 'table') ensureLineBoundary();
     else if (tagName === 'br') lineBreak();
     else if (BLOCK_TAGS.has(tagName)) {
-      chunks.push('\n\n');
+      if (tagName === 'div' && stanzaDivs.pop()) {
+        ensureLineBoundary();
+        afterVerse = preDepth === 0;
+      } else {
+        chunks.push('\n\n');
+      }
       if (tagName === 'pre' && preDepth > 0) preDepth -= 1;
     }
     if (tagName === 'table') {
@@ -213,6 +238,8 @@ function htmlToText(html: string): string {
   parser.on('text', ({ text }) => {
     if (excluded || templateDepth > 0) return;
     if (cellOpen.at(-1) === false && !/\S/.test(text)) return;
+    if (afterVerse && preDepth === 0 && ASCII_LAYOUT_WHITESPACE.test(text)) return;
+    afterVerse = false;
     let visible = text;
     if (afterBreak && preDepth === 0) {
       visible = text.replace(LEADING_ASCII_WHITESPACE, '');
@@ -227,6 +254,9 @@ function htmlToText(html: string): string {
 
 /** The comparison key every `\s` unit shares; a run of them reads as one. */
 const WHITESPACE_KEY = 0x20;
+
+/** Number of match starts returned per page, independently of the text chunk limit. */
+export const MATCH_PAGE_SIZE = 100;
 
 /** Comparison key per UTF-16 code unit, indexed by unit. Built by the first search. */
 let passageKeys: Uint16Array | undefined;
@@ -643,7 +673,7 @@ export class GutenbergTextService {
     ctx: Context,
     deadlineAtMs = Date.now() + READING_UPSTREAM_BUDGET_MS,
   ): Promise<CachedText> {
-    const cacheKey = `gutenberg/text/v4/${id}`;
+    const cacheKey = `gutenberg/text/v5/${id}`;
 
     const cached = await ctx.state.get<CachedText>(cacheKey);
     if (cached) {
@@ -711,7 +741,12 @@ export class GutenbergTextService {
    * can start a match before `from` inside a surrogate pair. No abort can arrive
    * while the scan holds the event loop, so the caller checks its signal first.
    */
-  findPassage({ text }: CachedText, find: string, from: number): PassageMatch | undefined {
+  findPassage(
+    { text }: CachedText,
+    find: string,
+    from: number,
+    allMatches = false,
+  ): PassageMatch | undefined {
     passageKeys ??= buildPassageKeys();
     const keys = passageKeys;
     const keyAt = (source: string, index: number) => keys[source.charCodeAt(index)] as number;
@@ -735,7 +770,11 @@ export class GutenbergTextService {
 
     /** Stored-text start of the last `size` keys, a ring indexed by key count. */
     const starts = new Int32Array(size);
-    let first: PassageMatch | undefined;
+    const offsets: number[] | undefined = allMatches ? [] : undefined;
+    let pageEnd = from;
+    let firstOffset = 0;
+    let firstLength = 0;
+    let matchCount = 0;
     let position = from;
     let keyCount = 0;
     let matched = 0;
@@ -753,13 +792,27 @@ export class GutenbergTextService {
       if (key === pattern[matched]) matched += 1;
       if (matched === size) {
         matched = 0;
-        if (first) {
-          first.laterMatches += 1;
-        } else {
-          const offset = starts[(keyCount - size) % size] as number;
-          first = { offset, length: position - offset, laterMatches: 0 };
+        if (matchCount === 0) {
+          firstOffset = starts[(keyCount - size) % size] as number;
+          firstLength = position - firstOffset;
         }
+        if (matchCount < MATCH_PAGE_SIZE && offsets) {
+          offsets.push(starts[(keyCount - size) % size] as number);
+          pageEnd = position;
+        }
+        matchCount += 1;
       }
+    }
+    if (matchCount === 0) return undefined;
+    const first = { offset: firstOffset, length: firstLength, laterMatches: matchCount - 1 };
+    if (offsets) {
+      const offsetsTruncated = matchCount > MATCH_PAGE_SIZE;
+      return {
+        ...first,
+        offsets,
+        offsetsTruncated,
+        ...(offsetsTruncated && { nextOffset: pageEnd }),
+      };
     }
     return first;
   }

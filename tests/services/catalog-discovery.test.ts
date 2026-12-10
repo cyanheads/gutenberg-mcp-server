@@ -139,6 +139,178 @@ afterEach(async () => {
 });
 
 describe('complete mirror discovery', () => {
+  it('re-slices live native pages into contiguous caller pages and matches the mirror', async () => {
+    vi.spyOn(mirror, 'ready').mockResolvedValue(false);
+    const records = Array.from({ length: 70 }, (_, i) => ({ ...liveRecord, id: i + 1 }));
+    http.route({
+      match: /^https:\/\/catalog\.test\/books\//,
+      respond: (request) => {
+        const page = Number(new URL(request.url).searchParams.get('page') ?? 1);
+        return Response.json({
+          count: records.length,
+          next: page < 3 ? 'https://catalog.test/books/?page=next' : null,
+          previous: null,
+          results: records.slice((page - 1) * 32, page * 32),
+        });
+      },
+    });
+    const result = await runToolContract(gutenbergSearchBooks, { page: 2, sort: 'ascending' });
+    const expected = Array.from({ length: 20 }, (_, index) => index + 21);
+    expect(bookIds(result)).toEqual(expected);
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 70,
+      hasMore: true,
+      requestedLimit: 20,
+      appliedLimit: 20,
+    });
+    expect(contentText(result)).toContain('Requested limit: 20 | Applied limit: 20');
+    expect(http.calls.map(({ request }) => new URL(request.url).searchParams.get('page'))).toEqual([
+      null,
+      '2',
+    ]);
+    const local = await mirror.searchBooks({ page: 2, sort: 'ascending' });
+    expect(local.books.map(({ id }) => id)).toEqual(expected);
+    const final = await runToolContract(gutenbergSearchBooks, { page: 4, sort: 'ascending' });
+    expect(bookIds(final)).toEqual(records.slice(60).map(({ id }) => id));
+    expect(final.structuredContent).toMatchObject({ page: 4, hasMore: false, totalCount: 70 });
+    const capped = await runToolContract(gutenbergSearchBooks, { limit: 100, sort: 'ascending' });
+    expect(bookIds(capped)).toEqual(records.slice(0, 32).map(({ id }) => id));
+    expect(capped.structuredContent).toMatchObject({ requestedLimit: 100, appliedLimit: 32 });
+    expect(contentText(capped)).toContain('Requested limit: 100 | Applied limit: 32');
+    const beyond = await runToolContract(gutenbergSearchBooks, { page: 5, sort: 'ascending' });
+    expect(beyond.structuredContent).toMatchObject({
+      error: { data: { reason: 'page_out_of_range' } },
+    });
+    expect(contentText(beyond)).toContain('Page 5 is beyond');
+  });
+
+  it('reports a changed catalog when the second native page of a valid window disappears', async () => {
+    vi.spyOn(mirror, 'ready').mockResolvedValue(false);
+    http.route({
+      match: /^https:\/\/catalog\.test\/books\//,
+      respond: (request) =>
+        new URL(request.url).searchParams.has('page')
+          ? Response.json({ detail: 'Invalid page.' }, { status: 404 })
+          : Response.json({
+              count: 64,
+              next: 'https://catalog.test/books/?page=2',
+              previous: null,
+              results: Array.from({ length: 32 }, (_, i) => ({ ...liveRecord, id: i + 1 })),
+            }),
+    });
+    const result = await runToolContract(gutenbergSearchBooks, { page: 2, limit: 20 });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'catalog_unavailable', retryable: true } },
+    });
+    expect(contentText(result)).toContain('catalog_unavailable');
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('never returns a partial live window when the second request exhausts the shared budget', async () => {
+    vi.spyOn(mirror, 'ready').mockResolvedValue(false);
+    vi.useFakeTimers();
+    try {
+      http.route({
+        match: /^https:\/\/catalog\.test\/books\//,
+        respond: (request) =>
+          new Promise<Response>((resolve, reject) => {
+            if (new URL(request.url).searchParams.has('page')) {
+              request.signal.addEventListener('abort', () => reject(request.signal.reason), {
+                once: true,
+              });
+              return;
+            }
+            setTimeout(
+              () =>
+                resolve(
+                  Response.json({
+                    count: 64,
+                    next: 'https://catalog.test/books/?page=2',
+                    previous: null,
+                    results: Array.from({ length: 32 }, (_, i) => ({ ...liveRecord, id: i + 1 })),
+                  }),
+                ),
+              14_000,
+            );
+          }),
+      });
+      const pending = runToolContract(gutenbergSearchBooks, { page: 2, limit: 20 });
+      await vi.advanceTimersByTimeAsync(15_000);
+      const result = await pending;
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'catalog_unavailable', retryable: true } },
+      });
+      expect(contentText(result)).toContain('catalog_unavailable');
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves no-I/O empty ID selections and rejects invalid limits at the tool boundary', async () => {
+    const ready = vi.spyOn(mirror, 'ready');
+    const result = await runToolContract(gutenbergSearchBooks, { ids: [], page: 5, limit: 2 });
+    expect(result.structuredContent).toMatchObject({
+      books: [],
+      page: 5,
+      totalCount: 0,
+      hasMore: false,
+      requestedLimit: 2,
+      appliedLimit: 2,
+    });
+    expect(contentText(result)).toContain('Requested limit: 2 | Applied limit: 2');
+    for (const limit of [0, -1, 1.5]) {
+      const invalid = await runToolContract(gutenbergSearchBooks, { limit });
+      expect(invalid.structuredContent).toMatchObject({ error: { code: -32602 } });
+    }
+    expect(ready).not.toHaveBeenCalled();
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('discloses partial RDF matching on both tools without a false empty or ID verdict', async () => {
+    (await mirror.mirror.raw()).exec('UPDATE books SET author_aliases = NULL WHERE id = 1');
+    const empty = await runToolContract(gutenbergSearchBooks, { author: 'missing', ids: [1] });
+    expect(empty.structuredContent).toMatchObject({ books: [], totalCount: 0 });
+    expect(noticeOf(empty)).toContain('partial');
+    expect(noticeOf(empty)).toContain('Omitted IDs may still match after refresh.');
+    expect(noticeOf(empty)).not.toMatch(/No books matched|IDs that matched nothing/);
+    expect(contentText(empty)).toContain(noticeOf(empty));
+
+    await seed([fixture(80, { lcc: ['PS'] }), fixture(81, { lcc: ['PS'] })]);
+    const browse = await runToolContract(gutenbergBrowsePopular, { lcc: ['PS'], limit: 1 });
+    expect(bookIds(browse)).toEqual([80]);
+    expect(noticeOf(browse)).toContain('partial');
+    expect(contentText(browse)).toContain('Other known matches omitted from this page');
+    expect(contentText(browse)).toContain(noticeOf(browse));
+    expect(browse.structuredContent).toMatchObject({
+      continuation: { arguments: { lcc: ['PS'], page: 2, limit: 1 } },
+    });
+    for (const filter of [
+      { query: 'elephant' },
+      { author: 'Émile' },
+      { contents: 'missing' },
+      { contributor: 'missing' },
+      { lcc: ['PS'] },
+    ]) {
+      expect(noticeOf(await runToolContract(gutenbergSearchBooks, filter))).toContain('partial');
+    }
+    for (const filter of [
+      {},
+      { query: '  ' },
+      { lcc: ['  '] },
+      { media_type: ['Text'] },
+      { ids: [], author: 'Émile' },
+    ]) {
+      expect(noticeOf(await runToolContract(gutenbergSearchBooks, filter)) ?? '').not.toContain(
+        'partial',
+      );
+    }
+    const past = await runToolContract(gutenbergSearchBooks, { lcc: ['PS'], page: 9 });
+    expect(past.isError).toBeFalsy();
+    expect(noticeOf(past)).toContain('partial');
+  });
+
   it('uses only the durable archive checkpoint for mirror provenance', async () => {
     const service = getGutendexService();
     const ctx = createMockContext();
@@ -363,10 +535,10 @@ describe('complete mirror discovery', () => {
     }
     expect((await mirror.searchBooks({ query: '\u0301 elephant' })).total).toBe(69);
     expect((await mirror.searchBooks({ topic: '\u0301 \u0301', ids: [70] })).total).toBe(1);
-    expect((await mirror.searchBooks({ query: 'elephant', page: 4 })).books).toEqual([]);
+    expect((await mirror.searchBooks({ query: 'elephant', page: 5 })).books).toEqual([]);
   });
   it('executes browse continuation through later search pages without losing filters or books', async () => {
-    for (const limit of [20, 32]) {
+    for (const limit of [20, 32, 100]) {
       const browse = await runToolContract(gutenbergBrowsePopular, {
         limit,
         languages: ['EN'],
@@ -384,7 +556,8 @@ describe('complete mirror discovery', () => {
         mime_type: 'text/',
         copyright: ['true', 'false', 'null'],
         sort: 'popular',
-        page: limit === 20 ? 1 : 2,
+        page: 2,
+        limit: Math.min(limit, 32),
       });
       const seen = new Set(output.books.map((book) => book.id));
       let hasMore = true;
@@ -398,7 +571,10 @@ describe('complete mirror discovery', () => {
           hasMore: boolean;
         };
         expect(result.totalCount).toBe(69);
-        for (const book of result.books) seen.add(book.id);
+        for (const book of result.books) {
+          expect(seen.has(book.id)).toBe(false);
+          seen.add(book.id);
+        }
         hasMore = result.hasMore;
         page += 1;
       }
@@ -506,13 +682,13 @@ describe('complete mirror discovery', () => {
       ids: Array.from({ length: 40000 }, (_, i) => i + 1),
     });
     expect(result.total).toBe(69);
-    expect(result.books).toHaveLength(32);
+    expect(result.books).toHaveLength(20);
   });
   it('uses Unicode literal substrings and all words at the actual SQL seam', async () => {
     const result = await mirror.searchBooks({ query: 'ÉLÉ åNG % _ modern tale two' });
     expect(result.total).toBe(69);
     expect(result.books.map((book) => book.id)).toEqual(
-      Array.from({ length: 32 }, (_, i) => i + 1),
+      Array.from({ length: 20 }, (_, i) => i + 1),
     );
     expect((await mirror.searchBooks({ query: 'elephant' })).total).toBe(69);
     expect((await mirror.searchBooks({ query: 'ÉLÉ åNG % _ modern tale absent' })).total).toBe(0);
@@ -540,24 +716,24 @@ describe('complete mirror discovery', () => {
   ])('filters %j before counts and pages', async (params, total) => {
     const result = await mirror.searchBooks(params as Parameters<typeof mirror.searchBooks>[0]);
     expect(result.total).toBe(total);
-    expect(result.books.length).toBe(Math.min(total, 32));
+    expect(result.books.length).toBe(Math.min(total, 20));
   });
 
   it('walks all pages deterministically, with stable totals and explicit exhausted-page errors', async () => {
     const ids: number[] = [];
-    for (const page of [1, 2, 3]) {
+    for (const page of [1, 2, 3, 4]) {
       const result = await getGutendexService().searchBooks({ page }, createMockContext());
       ids.push(...result.books.map((book) => book.id));
       expect(result.totalCount).toBe(70);
-      expect(result.hasMore).toBe(page < 3);
+      expect(result.hasMore).toBe(page < 4);
     }
     expect(ids).toEqual(Array.from({ length: 70 }, (_, i) => i + 1));
-    expect((await mirror.searchBooks({ sort: 'descending', page: 2 })).books[0]?.id).toBe(38);
+    expect((await mirror.searchBooks({ sort: 'descending', page: 2 })).books[0]?.id).toBe(50);
     expect(
-      (await mirror.searchBooks({ sort: 'ascending', page: 3 })).books.map((book) => book.id),
-    ).toEqual([65, 66, 67, 68, 69, 70]);
-    expect((await mirror.searchBooks({ page: 4 })).books).toEqual([]);
-    const result = await runToolContract(gutenbergSearchBooks, { page: 4 });
+      (await mirror.searchBooks({ sort: 'ascending', page: 4 })).books.map((book) => book.id),
+    ).toEqual([61, 62, 63, 64, 65, 66, 67, 68, 69, 70]);
+    expect((await mirror.searchBooks({ page: 5 })).books).toEqual([]);
+    const result = await runToolContract(gutenbergSearchBooks, { page: 5 });
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
       error: { data: { reason: 'page_out_of_range', recovery: { hint: expect.any(String) } } },
@@ -764,14 +940,14 @@ describe('author-year bounds', () => {
     ]);
     const input = { author_year_start: 1800, author_year_end: 1900, sort: 'popular' } as const;
     const seen: number[] = [];
-    for (const page of [1, 2, 3]) {
+    for (const page of [1, 2, 3, 4]) {
       const result = await getGutendexService().searchBooks(
         { ...input, page },
         createMockContext(),
       );
       /** The 69 base rows plus 301, 302, 306 and 1430; 500 and 13725 split the bounds. */
       expect(result.totalCount).toBe(73);
-      expect(result.hasMore).toBe(page < 3);
+      expect(result.hasMore).toBe(page < 4);
       seen.push(...result.books.map((book) => book.id));
     }
     expect(seen).toHaveLength(73);
@@ -1059,14 +1235,19 @@ describe('catalog language codes', () => {
       continuation: { tool: string; arguments: Record<string, unknown> };
     };
     expect(continuation.tool).toBe('gutenberg_search_books');
-    expect(continuation.arguments).toEqual({ languages: ['ang'], sort: 'popular', page: 1 });
+    expect(continuation.arguments).toEqual({
+      languages: ['ang'],
+      sort: 'popular',
+      page: 2,
+      limit: 1,
+    });
     expect(contentText(browse)).toContain('"languages":["ang"]');
 
     const parsed = gutenbergSearchBooks.input.parse(continuation.arguments);
     expect(parsed.languages).toEqual(['ang']);
     const next = await runToolContract(gutenbergSearchBooks, continuation.arguments);
     expect(next.isError).toBeFalsy();
-    expect(bookIds(next)).toEqual([9701, 9700]);
+    expect(bookIds(next)).toEqual([9700]);
     expect(next.structuredContent).toMatchObject({ totalCount: 2 });
   });
 
@@ -1172,13 +1353,13 @@ describe('translator filter', () => {
       createMockContext(),
     );
     expect(first).toMatchObject({ totalCount: 33, hasMore: true, page: 1, source: 'mirror' });
-    expect(first.books).toHaveLength(32);
+    expect(first.books).toHaveLength(20);
     const second = await getGutendexService().searchBooks(
       { translator: 'pager', page: 2 },
       createMockContext(),
     );
     expect(second).toMatchObject({ totalCount: 33, hasMore: false, page: 2 });
-    expect(second.books).toHaveLength(1);
+    expect(second.books).toHaveLength(13);
     const past = await runToolContract(gutenbergSearchBooks, { translator: 'pager', page: 3 });
     expect(past.structuredContent).toMatchObject({
       error: { data: { reason: 'page_out_of_range' } },

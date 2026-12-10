@@ -1007,13 +1007,13 @@ describe('GutendexService — log payload disclosure', () => {
   it('keeps the search arguments in the cache-hit log so it stays diagnosable', async () => {
     http.route({
       match: ANY_CATALOG_URL,
-      respond: () => Response.json({ count: 1, next: null, previous: null, results: [rawBook] }),
+      respond: () => Response.json({ count: 33, next: null, previous: null, results: [rawBook] }),
     });
     const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
     const service = makeService();
 
-    await service.searchBooks({ query: 'austen', languages: ['en'], page: 2 }, ctx);
-    await service.searchBooks({ query: 'austen', languages: ['en'], page: 2 }, ctx);
+    await service.searchBooks({ query: 'austen', languages: ['en'], page: 2, limit: 32 }, ctx);
+    await service.searchBooks({ query: 'austen', languages: ['en'], page: 2, limit: 32 }, ctx);
 
     const hit = (ctx.log as MockContextLogger).calls.find(
       (call) => call.msg === 'Catalog cache hit',

@@ -11,8 +11,7 @@
  * @module services/catalog-mirror/rdf-archive-stream
  */
 
-import { Readable } from 'node:stream';
-import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import type { Readable } from 'node:stream';
 import { extract } from 'tar-stream';
 import bz2 from 'unbzip2-stream';
 
@@ -39,30 +38,6 @@ export function catalogArchiveUrl(textBaseUrl: string): string {
 }
 
 /**
- * Read the archive's `Last-Modified` as an ISO 8601 timestamp without downloading it.
- * The value is the mirror's durable high-water mark: Project Gutenberg rebuilds the
- * archive daily, and an unchanged timestamp means a refresh has nothing to harvest.
- *
- * @returns The timestamp, or null when the mirror serves no usable `Last-Modified`.
- */
-export async function readArchiveTimestamp(
-  url: string,
-  signal: AbortSignal,
-): Promise<string | null> {
-  const response = await fetch(url, { method: 'HEAD', signal });
-  if (!response.ok) {
-    throw serviceUnavailable(
-      `The Project Gutenberg content mirror answered ${response.status} for the catalog archive.`,
-      { status: response.status },
-    );
-  }
-  const lastModified = response.headers.get('last-modified');
-  if (lastModified === null) return null;
-  const parsed = new Date(lastModified);
-  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
-}
-
-/**
  * Stream every per-book RDF document out of the archive, in archive order.
  *
  * Decompression and untarring run as a pipe chain rather than one buffered read: the
@@ -74,29 +49,19 @@ export async function readArchiveTimestamp(
  * so `10009` precedes `1000`. Position, not name, is therefore the only usable resume
  * key, and it is only meaningful against the same rebuild.
  *
- * @param url - Archive URL, from {@link catalogArchiveUrl}.
- * @param signal - Aborts the download and ends iteration.
+ * @param source - A stream of compressed archive bytes, owned by the iterator.
+ * @param signal - Ends iteration and closes the reader.
  * @param skip - Number of leading entries to pass over without reading their contents.
- *   Resumes an interrupted run without re-parsing what already landed; the download
- *   itself cannot be resumed, because a bzip2 stream has no seekable index.
+ *   Bzip2 has no seekable index, so the prefix is still decompressed.
  */
 export async function* streamCatalogArchive(
-  url: string,
+  source: Readable,
   signal: AbortSignal,
   skip = 0,
 ): AsyncGenerator<ArchiveEntry> {
-  const response = await fetch(url, { signal });
-  if (!response.ok || response.body === null) {
-    throw serviceUnavailable(
-      `The Project Gutenberg content mirror answered ${response.status} for the catalog archive.`,
-      { status: response.status },
-    );
-  }
-
-  const source = Readable.fromWeb(response.body);
   const entries = extract();
   /**
-   * `pipe` does not forward errors downstream, so a failed download or a corrupt
+   * `pipe` does not forward errors downstream, so an unreadable file or a corrupt
    * bzip2 block would otherwise stall the loop instead of throwing out of it.
    */
   const fail = (error: Error) => entries.destroy(error);
@@ -104,10 +69,14 @@ export async function* streamCatalogArchive(
   const decompressed = source.pipe(bz2());
   decompressed.on('error', fail);
   decompressed.pipe(entries);
+  const abort = () => entries.destroy(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
 
   let index = 0;
   try {
+    signal.throwIfAborted();
     for await (const entry of entries) {
+      signal.throwIfAborted();
       const match = ENTRY_NAME.exec(entry.header.name);
       if (match === null) {
         entry.resume();
@@ -124,6 +93,8 @@ export async function* streamCatalogArchive(
       yield { id: Number(match[1]), index: position, xml: Buffer.concat(chunks).toString('utf8') };
     }
   } finally {
+    signal.removeEventListener('abort', abort);
     source.destroy();
+    decompressed.destroy();
   }
 }

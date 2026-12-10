@@ -40,6 +40,7 @@ if (process.argv[2] === 'mirror') {
     instructions:
       'Project Gutenberg MCP server. No API key required. Typical workflow: gutenberg_search_books → gutenberg_get_book → gutenberg_get_text; search rows already carry is_readable, so use gutenberg_get_book for edition details such as credits, contents, imprint, and formats. Use gutenberg_browse_popular for discovery. gutenberg_get_text supports offset/limit chunking for long works — novels routinely exceed 500KB — and find to jump to a known passage. Check is_readable to select eligible Text records with UTF-8 plain text, or HTML without audio formats; it does not guarantee the mirror file exists. has_plain_text reports UTF-8 plain-text availability only. The local catalog mirror ignores case and accents; live matching may require accents, and passage find remains accent-sensitive. Popularity uses downloads in the last 30 days at the source snapshot. Outside code spans and fences, a backslash before punctuation in content[] is Markdown encoding; structuredContent carries every string as written. The gutenberg-guide skill (skill://gutenberg-guide/SKILL.md) carries the gates for readability, empty searches, front matter, chapters, paging, and ranking editions.',
     skills: 'skills',
+    usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
     /**
      * No tool here gates on `ctx.requestInput`, so nothing needs a session to
      * answer into. Declaring it in `src/` rather than leaving it to a deployment's

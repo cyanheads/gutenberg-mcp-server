@@ -121,8 +121,9 @@ beforeEach(() => {
     (cached: CachedText, offset: number, limit: number, matchLength?: number) =>
       realTextService().chunkText(cached, offset, limit, matchLength),
   );
-  mockTextService.findPassage.mockImplementation((cached: CachedText, find: string, from: number) =>
-    realTextService().findPassage(cached, find, from),
+  mockTextService.findPassage.mockImplementation(
+    (cached: CachedText, find: string, from: number, allMatches?: boolean) =>
+      realTextService().findPassage(cached, find, from, allMatches),
   );
 });
 
@@ -152,7 +153,7 @@ describe('gutenbergGetText — happy path', () => {
     });
     mockTextService.fetchAndCacheText.mockImplementation(
       async (book: Book, id: number, ctx: Context) => {
-        await ctx.state.set(`gutenberg/text/v4/${id}`, {
+        await ctx.state.set(`gutenberg/text/v5/${id}`, {
           ...cachedText,
           title: 'Peter Pan : $b [Peter and Wendy]',
         });
@@ -461,6 +462,84 @@ describe('gutenbergGetText — find', () => {
   it('counts a match in front matter as an ordinary match', async () => {
     const result = await runToolContract(gutenbergGetText, { id: 84, find: 'chapter i' });
     expect(result.structuredContent).toMatchObject({ match: { offset: 0, laterMatches: 0 } });
+  });
+
+  it('pages non-overlapping offsets by the final listed match’s stored width', async () => {
+    const text = `${'a a|'.repeat(99)}a   a a|a a`;
+    mockTextService.fetchAndCacheText.mockResolvedValue({ ...passageCache, text });
+    const args = { id: 84, find: 'a a', all_matches: true, limit: 1 };
+    const offsets = Array.from({ length: 100 }, (_, index) => index * 4);
+    const first = await runToolContract(gutenbergGetText, args);
+    const { match } = gutenbergGetText.output.parse(first.structuredContent);
+    expect(match).toEqual({
+      offset: 0,
+      length: 3,
+      laterMatches: 100,
+      offsets,
+      offsetsTruncated: true,
+      nextOffset: 401,
+    });
+    expect(first.structuredContent).toMatchObject({ text: 'a', length: 1 });
+    expect(contentText(first)).toContain(`Offsets: [${offsets.join(', ')}]`);
+    expect(contentText(first)).toContain('Offsets truncated: true | Next offset: 401');
+    expect(contentText(first)).toContain('offset=401 for the next match page');
+    expect(contentText(first)).toContain('offset=1, and no find to read the next chunk');
+
+    const second = await runToolContract(gutenbergGetText, { ...args, offset: match?.nextOffset });
+    expect(gutenbergGetText.output.parse(second.structuredContent).match).toEqual({
+      offset: 404,
+      length: 3,
+      laterMatches: 0,
+      offsets: [404],
+      offsetsTruncated: false,
+    });
+    expect(contentText(second)).toContain('Offsets: [404] | Offsets truncated: false');
+    expect(contentText(second)).not.toContain('next match page');
+  });
+
+  it('returns an untruncated list at exactly 100 matches', async () => {
+    mockTextService.fetchAndCacheText.mockResolvedValue({ ...passageCache, text: 'a'.repeat(200) });
+    const result = await runToolContract(gutenbergGetText, {
+      id: 84,
+      find: 'aa',
+      all_matches: true,
+      limit: 1,
+    });
+    expect(gutenbergGetText.output.parse(result.structuredContent).match).toEqual({
+      offset: 0,
+      length: 2,
+      laterMatches: 99,
+      offsets: Array.from({ length: 100 }, (_, index) => index * 2),
+      offsetsTruncated: false,
+    });
+    expect(contentText(result)).not.toContain('next occurrence');
+  });
+
+  it('leaves ordinary reads and single-match responses intact when paging is inactive', async () => {
+    const args = { id: 84, find: 'Prince' };
+    const ordinary = await runToolContract(gutenbergGetText, args);
+    expect(await runToolContract(gutenbergGetText, { ...args, all_matches: false })).toEqual(
+      ordinary,
+    );
+    const blank = await runToolContract(gutenbergGetText, { id: 84, find: ' ', all_matches: true });
+    expect(blank.isError).toBeFalsy();
+    expect(blank.structuredContent).not.toHaveProperty('match');
+  });
+
+  it.each([
+    [{ find: SENTINEL, all_matches: true }, 'passage_not_found'],
+    [{ find: 'Prince', all_matches: true, offset: PASSAGE_BOOK.length }, 'offset_out_of_range'],
+  ] as const)('keeps the error contract for match paging with %j', async (args, reason) => {
+    const result = await runToolContract(gutenbergGetText, { id: 84, ...args });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({ error: { data: { reason } } });
+    expect(contentText(result)).toContain(reason);
+  });
+
+  it('rejects a numeric all_matches value at the input boundary', () => {
+    const result = gutenbergGetText.input.safeParse({ id: 84, find: 'Prince', all_matches: 2 });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues).toMatchObject([{ code: 'invalid_type', path: ['all_matches'] }]);
   });
 
   it.each(['', '   ', ' \n\t\xa0'])('reads as usual for the blank find %j', async (find) => {
@@ -1402,9 +1481,10 @@ describe('gutenbergGetText — catalog record lookup', () => {
       error: {
         code: JsonRpcErrorCode.ServiceUnavailable,
         message: 'The Project Gutenberg catalog did not respond for book 79964.',
-        data: { reason: 'catalog_unavailable', recovery: { hint } },
+        data: { reason: 'catalog_unavailable', recovery: { hint }, retryable: true },
       },
     });
+    expect(JSON.stringify(result.content)).toContain('(reason catalog_unavailable · retryable)');
     // The record and the text come from one host, so the hint cannot exonerate it.
     expect(hint).not.toContain('not the file server');
     expect(services.http.calls.every((call) => call.request.url === recordUrl(79964))).toBe(true);

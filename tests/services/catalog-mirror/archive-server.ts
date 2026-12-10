@@ -26,7 +26,9 @@ export interface ArchiveServer {
   gets: number;
   /** HEAD requests served so far — the freshness probe a refresh sends first. */
   heads: number;
-  /** Resolves once the next GET has sent its headers, so a test can act mid-download. */
+  /** Hold the entire next GET response until the returned function is called. */
+  holdNextGet(): () => void;
+  /** Resolves when the server receives the next archive GET. */
   nextGet(): Promise<void>;
   /** Swap in a different fixture archive and timestamp, as a daily rebuild would. */
   serve(fixture: string, lastModified: Date): void;
@@ -44,8 +46,9 @@ export async function startArchiveServer(
   let failure: number | null = null;
   let throttled = false;
   let getWaiters: Array<() => void> = [];
+  let hold: Promise<void> | undefined;
 
-  const server: Server = createServer((req, res) => {
+  const server: Server = createServer(async (req, res) => {
     if (failure !== null) {
       res.writeHead(failure).end();
       return;
@@ -57,16 +60,22 @@ export async function startArchiveServer(
     res.setHeader('Content-Type', 'application/x-bzip2');
     res.setHeader('Content-Length', String(body.byteLength));
     res.setHeader('Last-Modified', stamp.toUTCString());
+    res.setHeader('ETag', `"fixture-${stamp.getTime()}-${body.byteLength}"`);
     if (req.method === 'HEAD') {
       control.heads += 1;
       res.writeHead(200).end();
       return;
     }
     control.gets += 1;
-    res.writeHead(200);
-    res.flushHeaders();
     for (const resolve of getWaiters) resolve();
     getWaiters = [];
+    if (hold !== undefined) {
+      const pending = hold;
+      hold = undefined;
+      await pending;
+    }
+    res.writeHead(200);
+    res.flushHeaders();
     if (!throttled) {
       res.end(body);
       return;
@@ -95,6 +104,11 @@ export async function startArchiveServer(
     heads: 0,
     nextGet() {
       return new Promise<void>((resolve) => getWaiters.push(resolve));
+    },
+    holdNextGet() {
+      const pending = Promise.withResolvers<void>();
+      hold = pending.promise;
+      return pending.resolve;
     },
     serve(next, nextStamp) {
       body = readFileSync(new URL(next, FIXTURE_DIR));

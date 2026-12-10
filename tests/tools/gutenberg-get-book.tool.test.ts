@@ -1013,9 +1013,11 @@ describe('gutenbergGetBook — per-book RDF lookup', () => {
         data: {
           reason: 'catalog_unavailable',
           recovery: { hint: declared('catalog_unavailable') },
+          retryable: true,
         },
       },
     });
+    expect(JSON.stringify(result.content)).toContain('(reason catalog_unavailable · retryable)');
     for (const leak of ['mirror.test', '://', 'readTagExp', 'dcterms']) {
       expect(JSON.stringify(result)).not.toContain(leak);
     }

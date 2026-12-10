@@ -7,7 +7,7 @@
  * @module tests/services/catalog-mirror/catalog-mirror-service.test
  */
 
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { requestContextService, schedulerService } from '@cyanheads/mcp-ts-core/utils';
@@ -213,6 +213,68 @@ describe('CatalogMirrorService — queries', () => {
 });
 
 describe('CatalogMirrorService — refresh', () => {
+  it('preserves canonical matches when a ready catalog has uninspected RDF metadata', async () => {
+    await service.runSync({ mode: 'init' });
+    const db = await service.mirror.raw();
+    db.exec('UPDATE books SET author_aliases = NULL, author_aliases_folded = NULL');
+
+    expect((await service.searchBooks({ author: 'Confucius' })).books.map(({ id }) => id)).toEqual([
+      10056,
+    ]);
+    expect(
+      (await service.searchBooks({ query: 'Frankenstein' })).books.map(({ id }) => id),
+    ).toEqual([84]);
+    await expect(service.ready()).resolves.toBe(true);
+  });
+
+  it('repairs an unchanged archive and reports coverage from a separate open connection', async () => {
+    await service.runSync({ mode: 'init' });
+    const db = await service.mirror.raw();
+    db.exec('UPDATE books SET author_aliases = NULL, author_aliases_folded = NULL');
+
+    const repair = makeService({ pageSize: 2 });
+    const controller = new AbortController();
+    try {
+      const partial = await service.searchBooks({ author: '孔子' });
+      expect(partial).toMatchObject({ books: [], partialCoverage: true });
+      expect(await service.searchBooks({ media_type: ['Text'] })).not.toHaveProperty(
+        'partialCoverage',
+      );
+      await expect(
+        repair.runSync({
+          mode: 'refresh',
+          signal: controller.signal,
+          onProgress: ({ pages }) => {
+            if (pages === 1) controller.abort(new Error('repair interrupted'));
+          },
+        }),
+      ).rejects.toThrow();
+      expect((await repair.verify()).cursor).toMatch(/^[a-f0-9]{64}\|2$/);
+      const interruptedGets = mirror.gets;
+      const resumed = await repair.runSync({ mode: 'refresh' });
+      expect(resumed.recordsApplied).toBe(SAMPLE_IDS.length - 2);
+      expect(mirror.gets).toBe(interruptedGets);
+
+      const covered = await service.searchBooks({ author: '孔子' });
+      expect(covered.books.map(({ id }) => id)).toEqual([10056]);
+      expect(covered).not.toHaveProperty('partialCoverage');
+      const gets = mirror.gets;
+      const heads = mirror.heads;
+      expect((await repair.runSync({ mode: 'refresh' })).pagesFetched).toBe(0);
+      expect(mirror.gets).toBe(gets);
+      expect(mirror.heads).toBe(heads + 1);
+    } finally {
+      await repair.close();
+    }
+  });
+
+  it('applies the selected limit to the mirror offset and keeps the count', async () => {
+    await service.runSync({ mode: 'init' });
+    const result = await service.searchBooks({ sort: 'ascending', page: 2, limit: 3 });
+    expect(result.books.map(({ id }) => id)).toEqual(SAMPLE_IDS.slice(3, 6));
+    expect(result.total).toBe(SAMPLE_IDS.length);
+  });
+
   it('does no work when the archive has not been rebuilt', async () => {
     await service.runSync({ mode: 'init' });
     const downloadsAfterInit = mirror.gets;
@@ -261,6 +323,51 @@ describe('CatalogMirrorService — refresh', () => {
 });
 
 describe('CatalogMirrorService — resume', () => {
+  it('renews the same lease during a download and fences writes after a takeover', async () => {
+    const resume = mirror.holdNextGet();
+    const downloading = mirror.nextGet();
+    const claimant = makeService();
+    const leases = claimant.mirror.store.syncLease;
+    const activeLeases = service.mirror.store.syncLease;
+    if (!leases || !activeLeases) throw new Error('The SQLite fixture has no sync lease.');
+    const clock = vi.spyOn(Date, 'now');
+    const startedAtMs = Date.now();
+    clock.mockReturnValue(startedAtMs);
+    const renewal = vi.spyOn(activeLeases, 'renew');
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const run = service.runSync({ mode: 'init' });
+    const failure = expect(run).rejects.toMatchObject({ data: { reason: 'sync_lease_lost' } });
+    try {
+      await downloading;
+      expect((await service.verify()).rows).toBe(0);
+      clock.mockReturnValue(startedAtMs + 40_000);
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(renewal).toHaveBeenCalledTimes(1);
+      await expect(renewal.mock.results[0]?.value).resolves.toBe(true);
+      clock.mockReturnValue(startedAtMs + 120_001);
+      expect(await leases.claim('replacement', 120_000)).toBeUndefined();
+      clock.mockReturnValue(startedAtMs + 160_001);
+      const takeover = await leases.claim('replacement', 120_000);
+      expect(takeover).toBeDefined();
+      const part = join(workDir, 'catalog.sqlite.rdf-files.tar.bz2.part');
+      writeFileSync(part, 'replacement owner');
+      try {
+        resume();
+        await failure;
+        expect(readFileSync(part, 'utf8')).toBe('replacement owner');
+      } finally {
+        if (takeover) await leases.release(takeover);
+      }
+    } finally {
+      resume();
+      await Promise.allSettled([run, failure]);
+      vi.useRealTimers();
+      clock.mockRestore();
+      renewal.mockRestore();
+      await claimant.close();
+    }
+  });
+
   it('continues from the persisted position instead of restarting', async () => {
     service = makeService({ pageSize: 2 });
     const controller = new AbortController();
@@ -278,16 +385,47 @@ describe('CatalogMirrorService — resume', () => {
     const interrupted = await service.verify();
     expect(interrupted.rows).toBe(2);
     expect(interrupted.status.status).toBe('error');
-    expect(interrupted.cursor).toBe(`${FIRST_BUILD.toISOString()}|2`);
+    expect(interrupted.cursor).toMatch(/^[a-f0-9]{64}\|2$/);
     await expect(service.ready()).resolves.toBe(false);
+    const part = join(workDir, 'catalog.sqlite.rdf-files.tar.bz2.part');
+    expect(existsSync(part)).toBe(true);
+    expect(existsSync(`${part}.json`)).toBe(true);
+    const interruptedGets = mirror.gets;
 
     const resumed = await service.runSync({ mode: 'init' });
 
     /** Six of the eight records remained: the run resumed, it did not start over. */
     expect(resumed.recordsApplied).toBe(SAMPLE_IDS.length - 2);
     expect(resumed.total).toBe(SAMPLE_IDS.length);
+    expect(mirror.gets).toBe(interruptedGets);
+    expect(existsSync(part)).toBe(false);
+    expect(existsSync(`${part}.json`)).toBe(false);
     await expect(service.ready()).resolves.toBe(true);
     expect((await service.verify()).cursor).toBeUndefined();
+  });
+
+  it('drops a corrupt complete spool so the next run can download it again', async () => {
+    service = makeService({ pageSize: 2 });
+    const controller = new AbortController();
+    await expect(
+      service.runSync({
+        mode: 'init',
+        signal: controller.signal,
+        onProgress: () => controller.abort(new Error('interrupted')),
+      }),
+    ).rejects.toThrow();
+    const part = join(workDir, 'catalog.sqlite.rdf-files.tar.bz2.part');
+    const damaged = readFileSync(part);
+    damaged[0] = 0;
+    writeFileSync(part, damaged);
+
+    const gets = mirror.gets;
+    await expect(service.runSync({ mode: 'init' })).rejects.toThrow();
+    expect(mirror.gets).toBe(gets);
+    expect(existsSync(part)).toBe(false);
+    const run = await service.runSync({ mode: 'init' });
+    expect(mirror.gets).toBe(gets + 1);
+    expect(run.total).toBe(SAMPLE_IDS.length);
   });
 
   it('emits no tombstones on a resumed run, whose ID set is incomplete', async () => {
