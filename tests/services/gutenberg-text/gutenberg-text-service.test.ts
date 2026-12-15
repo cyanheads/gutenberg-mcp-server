@@ -1796,7 +1796,7 @@ describe('GutenbergTextService.findPassage — whole words', () => {
     ['before a supplementary symbol', 'mist😀', 'mist', 0],
     ['after a supplementary symbol', '😀mist', 'mist', 2],
     ['past a rejected overlapping candidate', 'xmist mist mist', 'mist mist', 6],
-    ['past a rejected candidate sharing a prefix', 'aab aa aab', 'aab', 0],
+    ['past a rejected candidate and a partial one', 'aabs aa aab', 'aab', 8],
   ])('matches %s', (_name, text, find, offset) => {
     expect(locate(text, find)?.offset).toBe(offset);
   });
@@ -2540,9 +2540,9 @@ describe('GutenbergTextService — equations on the HTML path', () => {
       'x\t= 1',
     ],
     [
-      'reads one between verse lines',
-      '<div class="stanza"><div class="verse">a</div><img data-tex="x"> b<div class="verse">c</div></div>',
-      'a\nx b\nc',
+      'keeps the space between two that follow a verse line',
+      '<div class="stanza"><div class="verse">a</div><img data-tex="x"> <img data-tex="y"><div class="verse">c</div></div>',
+      'a\nx y\nc',
     ],
     ['reads a self-closing tag in capitals', '<p>a <IMG ALT="y" DATA-TEX="x"/> b</p>', 'a x b'],
   ])('%s', async (_name, html, expected) => {

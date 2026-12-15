@@ -1179,9 +1179,9 @@ describe('GutendexService — native page pairs', () => {
     expect(requested()).toEqual([1, 2, 1, 2]);
   });
 
-  it('reports page_out_of_range when the fresh first page no longer reaches the window', async () => {
+  it('reports page_out_of_range when the fresh catalog ends where the window starts', async () => {
     const { service, ctx } = await withFirstPageCached();
-    catalog = ids(1, 15);
+    catalog = ids(1, 20);
 
     await expect(service.searchBooks({ page: 2 }, ctx)).rejects.toMatchObject({
       data: { reason: 'page_out_of_range' },
