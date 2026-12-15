@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.6](changelog/0.3.x/0.3.6.md) — 2026-12-15
+
+Find whole words in a book, see when its text was last updated, and read the equations in converted HTML editions. Accent-only filters and reversed year ranges now fail with a named error instead of silently answering a different search.
+
 ## [0.3.5](changelog/0.3.x/0.3.5.md) — 2026-12-10
 
 Set the catalog page size, find repeated passages in one call, and resume interrupted mirror downloads.
