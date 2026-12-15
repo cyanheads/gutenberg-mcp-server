@@ -18,6 +18,7 @@
 /node_modules/.vitest-cache/
 /logs/
 /.cache/
+/.tsbuildinfo*
 /.mirror/
 /.scratch/
 /.github/
