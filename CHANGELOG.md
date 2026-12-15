@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [0.3.6](changelog/0.3.x/0.3.6.md) — 2026-12-15
 
-Find whole words in a book, see when its text was last updated, and read the equations in converted HTML editions. Accent-only filters and reversed year ranges now fail with a named error instead of silently answering a different search.
+Find whole words in a book, see when its text was last updated, and read the equations in converted HTML editions. Accent-only filters and reversed year ranges now fail with a named error.
 
 ## [0.3.5](changelog/0.3.x/0.3.5.md) — 2026-12-10
 
