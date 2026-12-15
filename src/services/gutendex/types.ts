@@ -137,8 +137,8 @@ export function foldSearchText(value: string): string {
 }
 
 /**
- * Catalog substring matching ignores accents and expands letters NFKD leaves intact.
- * The fold is linear in the text's length, which needs both mark removals.
+ * Catalog substring matching ignores accents and expands letters NFKD leaves intact,
+ * in time linear in the text's length.
  */
 export function foldCatalogText(value: string): string {
   return foldSearchText(value)

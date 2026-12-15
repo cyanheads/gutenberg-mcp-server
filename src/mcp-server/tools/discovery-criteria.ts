@@ -144,8 +144,8 @@ const FOLDED_FILTERS = [
 
 /**
  * The first supplied text filter the catalog fold leaves nothing of, such as a lone accent.
- * Normalization would unset or widen it, so the handlers refuse it. Blank and NUL-only
- * values count as unset.
+ * Normalization would unset it, so the handlers refuse it. Blank and NUL-only values
+ * count as unset.
  */
 export function unsearchableFilter(
   input: SearchParams,
