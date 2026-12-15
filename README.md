@@ -50,11 +50,11 @@ The published [gutenberg-guide](./skills/gutenberg-guide/SKILL.md) skill covers 
 
 - Use `query` for words in titles and author names. The local mirror also matches alternative titles. Use `author` for one creator’s name and aliases, `translator` or `contributor` for other credits, and `contents` for a phrase in a collection’s table of contents.
 - Combine with `topic`, `languages` (e.g. `en`), `author_year_start`, `author_year_end`, `ids`, `mime_type`, or `copyright` (`"false"` means public domain in the USA). `media_type` selects any listed catalog type, and `lcc` selects any listed Library of Congress Classification prefix.
-- With both author-year bounds, one author must meet both. The live fallback checks the bounds separately and says so in a notice
+- With both author-year bounds, `author_year_start` is the earlier year and one author must meet both. The live fallback checks the bounds separately and says so in a notice
 - `sort` is `popular` (default) or `ascending`/`descending` by Gutenberg ID. Search defaults to 20 books per page. Pass `limit` to request a different size, up to 32. Keep the same `limit` as you advance `page` while `hasMore` is true.
-- The mirror ignores case and accents in title, name, subject, and contents matching. Gutendex uses its own matching rules.
+- The mirror ignores case and accents in title, name, subject, and contents matching. Gutendex uses its own matching rules. A text filter holding only accents or marks, such as a lone `´`, fails with `unsearchable_filter`.
 - Search and browse rows include `media_type`, `lcc`, `is_readable`, and `has_plain_text`. `catalogSource` identifies a local `mirror` or `live` Gutendex answer. `catalogAsOf` gives the last recorded archive timestamp when available. An empty ID selection consults neither catalog and omits both fields.
-- Author, contributor, contents, media-type, and LCC filters require the mirror (`filter_requires_mirror`). Gutendex fallback reports `translator_requires_mirror` for a translator filter and `query_requires_mirror` for more than four query words. Exhausted pages report `page_out_of_range`. Upstream failures report `catalog_rejected` or `catalog_unavailable`.
+- Author, contributor, contents, media-type, and LCC filters require the mirror (`filter_requires_mirror`). Gutendex fallback reports `translator_requires_mirror` for a translator filter and `query_requires_mirror` for more than four query words. Exhausted pages report `page_out_of_range`, and a start year later than the end year reports `reversed_year_range`. Upstream failures report `catalog_rejected` or `catalog_unavailable`.
 
 ---
 
@@ -71,10 +71,13 @@ The published [gutenberg-guide](./skills/gutenberg-guide/SKILL.md) skill covers 
 ### `gutenberg_get_text` <sub>tool</sub>
 
 - Reads a book in `offset`/`limit` chunks (default `limit` 20,000, capped at 50,000), with the Gutenberg license header and footer stripped. `requestedLimit` and `appliedLimit` report both
+- Positions and lengths count UTF-16 code units. A chunk never splits a character: an `offset` inside one starts at that character, and `length` can be 2 when `limit` is 1
 - Prefers UTF-8 plain text and falls back to HTML converted to text; `sourceFormat` says which. Returns `totalChars`, `length`, `remainingChars`, `hasMore`, and `provenance` (ID, title, license URL). Use `length`, not `limit`, to compute the next `offset`
+- `textUpdated` is the "Most recently updated" date from the header of the file that was read, so a citation by offset can name its text revision. It is null when the header gives no clear date
 - `find` jumps to a passage instead of paging to it: the chunk starts at the first match at or after `offset`, and `match` reports its `offset`, `length`, and `laterMatches`. Matching ignores letter case and whitespace runs, and treats straight and curly quotes alike; accents and punctuation must match
 - To locate repeated passages, pass `find` with `all_matches: true`. `match.offsets` lists up to 100 non-overlapping hits. If `match.offsetsTruncated` is true, repeat the search with `offset` set to `match.nextOffset`.
-- Converted HTML editions blank every line that holds no visible character, keep each table row on one line with tab-separated cells, and separate verse lines by one newline and stanzas by a blank line
+- `whole_words: true` skips matches inside longer words, so `mist` is found in `mist-laden` and `_mist_` but not in `mistaken`. `match.wholeWords` confirms it applied; repeat it on every continuation
+- Converted HTML editions blank every line that holds no visible character, keep each table row on one line with tab-separated cells, and separate verse lines by one newline and stanzas by a blank line. Equations stored as images with their TeX read as that TeX, in place
 - Files over 8 MiB are read as four parallel byte ranges when the mirror supports them; a file over 40 MiB fails with `text_too_large`
 - Fails with `not_found`, `audio_book` (`media_type "Sound"`), `no_text_format`, `offset_out_of_range`, `passage_not_found`, `text_file_not_found`, `text_fetch_rejected`, `text_too_large`, `invalid_text_response`, `text_fetch_failed`, `catalog_rejected`, or `catalog_unavailable`
 
@@ -84,7 +87,7 @@ The published [gutenberg-guide](./skills/gutenberg-guide/SKILL.md) skill covers 
 
 - Returns up to 32 titles (`limit`, default 20), most downloaded in the last 30 days first. `requestedLimit` and `appliedLimit` report the cap
 - Optional `languages`, `topic`, `mime_type`, `media_type`, `lcc`, and `copyright` filters work as in search. `totalInCatalog` gives the full count
-- Output reports truncation and carries a `continuation` pointing at `gutenberg_search_books`. Empty results succeed with a notice. Mirror-only filters can fail with `filter_requires_mirror`. Upstream failures use `catalog_rejected` or `catalog_unavailable`.
+- Output reports truncation and carries a `continuation` pointing at `gutenberg_search_books`. Empty results succeed with a notice. Mirror-only filters can fail with `filter_requires_mirror`, and a topic holding only accents or marks fails with `unsearchable_filter`. Upstream failures use `catalog_rejected` or `catalog_unavailable`.
 
 ---
 

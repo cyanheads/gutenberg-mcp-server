@@ -1,6 +1,6 @@
 # gutenberg-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 15:57:14
+Generated on: 2026-12-15 17:56:38
 
 ```text
 gutenberg-mcp-server/
@@ -197,6 +197,8 @@ gutenberg-mcp-server/
 │   │       │   └── pg84.rdf
 │   │       ├── catalog-sample-updated.tar.bz2
 │   │       └── catalog-sample.tar.bz2
+│   ├── helpers/
+│   │   └── stalling-responder.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── scripts/
@@ -248,6 +250,7 @@ gutenberg-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
