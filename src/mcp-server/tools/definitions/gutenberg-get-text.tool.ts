@@ -18,7 +18,7 @@ import { getGutendexService } from '@/services/gutendex/gutendex-service.js';
 export const gutenbergGetText = tool('gutenberg_get_text', {
   title: 'Get Gutenberg Book Text',
   description:
-    'Retrieve the plain-text content of a Project Gutenberg book, stripped of the standard license header and footer. Front matter such as producer credits, the title page, contents, and prefaces stays in the text. For long works — novels routinely run 500KB–2MB — use offset and limit to read in chunks rather than fetching the whole book at once, or pass find to jump to a known passage without paging. The response reports totalChars and remainingChars for reliable pagination. Prefers UTF-8 plain text; falls back to an HTML edition converted to text; refuses audio books (media_type "Sound") with a clear error.',
+    'Retrieve the plain-text content of a Project Gutenberg book, stripped of the standard license header and footer. Front matter such as producer credits, the title page, contents, and prefaces stays in the text. For long works — novels routinely run 500KB–2MB — use offset and limit to read in chunks rather than fetching the whole book at once, or pass find to jump to a known passage without paging. The response reports totalChars and remainingChars for reliable pagination, and textUpdated for the revision those offsets belong to. Prefers UTF-8 plain text; falls back to an HTML edition converted to text; refuses audio books (media_type "Sound") with a clear error.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   inputAliases: { book_id: 'id' },
 
@@ -36,7 +36,7 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
       .min(0)
       .default(0)
       .describe(
-        'Character offset into the stripped literary text at which to start reading. 0 returns the beginning of the work. To read subsequent chunks, use offset = prior_offset + prior_length (the length field from the previous response — NOT offset + limit, because the actual returned length may be slightly less than limit due to paragraph-boundary trimming). With find, the search starts here and the returned chunk starts at the match.',
+        'Offset into the stripped literary text at which to start reading, in UTF-16 code units: most characters count as one, and one outside the Basic Multilingual Plane, such as an emoji, as two. 0 returns the beginning of the work. To read subsequent chunks, use offset = prior_offset + prior_length (the length field from the previous response — NOT offset + limit, because the actual returned length may be slightly less than limit due to paragraph-boundary trimming). An offset inside a two-unit character starts at that character. With find, the search starts here and the returned chunk starts at the match.',
       ),
     limit: z
       .number()
@@ -44,20 +44,26 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
       .min(1)
       .default(20000)
       .describe(
-        'Requested maximum characters. Default 20,000; requests above 50,000 are capped locally at 50,000. Paragraph-boundary trimming may return less than the applied limit — use length for continuation. Trimming never cuts before a find match ends.',
+        'Requested maximum length in UTF-16 code units. Default 20,000; requests above 50,000 are capped locally at 50,000. Paragraph-boundary trimming may return less than the applied limit — use length for continuation. Trimming never cuts before a find match ends. A chunk never splits a character, so length can be one less than limit, or 2 when limit is 1.',
       ),
     find: z
       .string()
       .trim()
       .optional()
       .describe(
-        'A passage to locate instead of paging to it: the response starts at the first occurrence at or after offset and adds match, and an absent passage fails with passage_not_found rather than returning other text. Matching ignores letter case and whitespace around find. Any run of spaces, tabs, or line breaks matches any other such run, so a hard-wrapped line still matches. Straight and curly quotes match each other. Accents count: "cafe" does not match "café". Everything else is literal, with no wildcards or patterns, so an italic word stored as _word_ needs its underscores. A blank find is an ordinary read.',
+        'A passage to locate instead of paging to it: the response starts at the first occurrence at or after offset and adds match, and an absent passage fails with passage_not_found rather than returning other text. Matching ignores letter case and whitespace around find. Any run of spaces, tabs, or line breaks matches any other such run, so a hard-wrapped line still matches. Straight and curly quotes match each other. Accents count: "cafe" does not match "café". Everything else is literal, with no wildcards or patterns, so an italic word stored as _word_ needs its underscores. A match can sit inside a longer word unless whole_words is true. A blank find is an ordinary read.',
       ),
     all_matches: z
       .boolean()
       .optional()
       .describe(
-        `With a nonblank find, return up to ${MATCH_PAGE_SIZE} non-overlapping match offsets from the requested offset, including the first match. When offsetsTruncated is true, repeat the same find with all_matches: true and offset = match.nextOffset. laterMatches still counts every occurrence after the first match in this search. Ignored on an ordinary read.`,
+        `With a nonblank find, return up to ${MATCH_PAGE_SIZE} non-overlapping match offsets from the requested offset, including the first match. When offsetsTruncated is true, repeat the same find and whole_words with all_matches: true and offset = match.nextOffset. laterMatches still counts every occurrence after the first match in this search. Ignored on an ordinary read.`,
+      ),
+    whole_words: z
+      .boolean()
+      .optional()
+      .describe(
+        'With a nonblank find, keep only whole-word matches: a match is skipped when a letter, combining mark, or digit stands on both sides of either of its ends. "mist" then matches in "mist-laden", "mist\'s", and "_mist_", but not in "mistaken". Applies to the first match, laterMatches, and offsets. Text written without spaces between words, such as Chinese, rarely matches. Ignored on an ordinary read.',
       ),
   }),
 
@@ -67,30 +73,46 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
     text: z
       .string()
       .describe(
-        'The requested chunk of literary text, stripped of Gutenberg license boilerplate. Encoding: UTF-8. Line endings: normalized to LF.',
+        'The requested chunk of literary text, stripped of Gutenberg license boilerplate. Encoding: UTF-8. Line endings: normalized to LF. In text converted from HTML, an equation the edition stores with its TeX source appears in place as that TeX.',
       ),
     offset: z
       .number()
-      .describe('Character offset where this chunk begins: the match start when find matched.'),
-    length: z.number().describe('Number of characters in this chunk.'),
+      .describe(
+        'Where this chunk begins, in UTF-16 code units: the match start when find matched, or one before the requested offset when that fell inside a character.',
+      ),
+    length: z
+      .number()
+      .describe(
+        'Length of this chunk in UTF-16 code units. Can be 2 when limit is 1, since a character is never split.',
+      ),
     requestedLimit: z
       .number()
-      .describe('Positive integral character limit requested by the caller, before capping.'),
-    appliedLimit: z.number().describe('Character limit applied to this chunk, at most 50,000.'),
+      .describe(
+        'Positive integral limit requested by the caller, in UTF-16 code units, before capping.',
+      ),
+    appliedLimit: z
+      .number()
+      .describe('Limit applied to this chunk, in UTF-16 code units, at most 50,000.'),
     totalChars: z
       .number()
       .describe(
-        'Total characters in the stripped literary text. Use with offset and length to determine progress and plan subsequent calls.',
+        'Total length of the stripped literary text in UTF-16 code units. Use with offset and length to determine progress and plan subsequent calls.',
       ),
     remainingChars: z
       .number()
       .describe(
-        'Characters remaining after this chunk (totalChars - offset - length). 0 means this chunk includes the end of the book.',
+        'UTF-16 code units remaining after this chunk (totalChars - offset - length). 0 means this chunk includes the end of the book.',
       ),
     hasMore: z
       .boolean()
       .describe(
         'True if there is more text after this chunk. When true, call again with offset = offset + length and no find.',
+      ),
+    textUpdated: z
+      .string()
+      .nullable()
+      .describe(
+        'Date (YYYY-MM-DD) on the "Most recently updated" line of the source file\'s header, naming the revision that offsets in this text belong to. Null when the header has no such line, or none that gives one clear date. This is not the ebook release date.',
       ),
     provenance: z
       .string()
@@ -104,16 +126,16 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
       .object({
         offset: z
           .number()
-          .describe('Start of the match, in the same coordinates as offset and totalChars.'),
+          .describe('Start of the match, in UTF-16 code units like offset and totalChars.'),
         length: z
           .number()
           .describe(
-            'Characters the match spans in the stored text. Can differ from the length of find, since a whitespace run matches a run of any length.',
+            'UTF-16 code units the match spans in the stored text. Can differ from the length of find, since a whitespace run matches a run of any length.',
           ),
         laterMatches: z
           .number()
           .describe(
-            'Non-overlapping occurrences after this one. For a single-match call, repeat the same find with offset = match.offset + match.length for the next match.',
+            'Non-overlapping occurrences after this one. For a single-match call, repeat the same find and whole_words with offset = match.offset + match.length for the next match.',
           ),
         offsets: z
           .array(z.number())
@@ -129,8 +151,12 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
           .number()
           .optional()
           .describe(
-            'Exclusive end of the last listed match in the stored text. Present when offsetsTruncated is true.',
+            'Exclusive end of the last listed match in the stored text: the offset for the next match page, with the same find and whole_words. Present when offsetsTruncated is true.',
           ),
+        wholeWords: z
+          .boolean()
+          .optional()
+          .describe('True when whole_words kept only whole-word matches. Absent otherwise.'),
       })
       .optional()
       .describe('Where find matched. Absent on a read without find.'),
@@ -201,9 +227,9 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
     {
       reason: 'passage_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'find has no occurrence at or after offset.',
+      when: 'find has no occurrence at or after offset, or none that is a whole word when whole_words is true.',
       recovery:
-        'Try a shorter phrase, or a lower offset if the passage may sit earlier in the book. Matching ignores letter case, treats any whitespace run as one space, and treats straight and curly quotes alike; accents, dashes, and underscores around italic words must match the text exactly.',
+        'Try a shorter phrase, or a lower offset if the passage may sit earlier in the book. Matching ignores letter case, treats any whitespace run as one space, and treats straight and curly quotes alike; accents, dashes, and underscores around italic words must match the text exactly. With whole_words, a phrase found only inside longer words does not match; retry without it to reach those.',
     },
     {
       reason: 'text_fetch_failed',
@@ -292,16 +318,14 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
     let match: PassageMatch | undefined;
     if (input.find) {
       ctx.signal.throwIfAborted();
-      match = getGutenbergTextService().findPassage(
-        cached,
-        input.find,
-        input.offset,
-        input.all_matches,
-      );
+      match = getGutenbergTextService().findPassage(cached, input.find, input.offset, {
+        allMatches: input.all_matches,
+        wholeWords: input.whole_words,
+      });
       if (!match) {
         throw ctx.fail(
           'passage_not_found',
-          `Book ${input.id} has no occurrence of the passage at or after offset ${input.offset}.`,
+          `Book ${input.id} has no ${input.whole_words ? 'whole-word ' : ''}occurrence of the passage at or after offset ${input.offset}.`,
         );
       }
     }
@@ -325,6 +349,7 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
       totalChars: chunk.totalChars,
       remainingChars: chunk.remainingChars,
       hasMore: chunk.hasMore,
+      textUpdated: cached.textUpdated,
       provenance,
       sourceFormat: chunk.sourceFormat,
       ...(match && { match }),
@@ -341,22 +366,24 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
 
     const end = result.offset + result.length;
     lines.push(
-      `**Characters ${result.offset.toLocaleString()}–${(end - 1).toLocaleString()} of ${result.totalChars.toLocaleString()}** | Length: ${result.length.toLocaleString()} chars | ${result.remainingChars.toLocaleString()} remaining | hasMore: ${result.hasMore} | Format: ${result.sourceFormat}`,
+      `**Characters ${result.offset.toLocaleString()}–${(end - 1).toLocaleString()} of ${result.totalChars.toLocaleString()}** | Length: ${result.length.toLocaleString()} UTF-16 code units | ${result.remainingChars.toLocaleString()} remaining | hasMore: ${result.hasMore} | Format: ${result.sourceFormat}`,
     );
     lines.push('');
     lines.push('---');
     lines.push(
-      `Requested limit: ${result.requestedLimit.toLocaleString()} | Applied limit: ${result.appliedLimit.toLocaleString()}`,
+      `Requested limit: ${result.requestedLimit.toLocaleString()} | Applied limit: ${result.appliedLimit.toLocaleString()} | Text last updated: ${result.textUpdated ?? 'Not available'}`,
     );
     lines.push('');
     if (result.match) {
-      const { offset, length, laterMatches, offsets, offsetsTruncated, nextOffset } = result.match;
+      const { offset, length, laterMatches, offsets, offsetsTruncated, nextOffset, wholeWords } =
+        result.match;
       const page = offsets
         ? ` | Offsets: [${offsets.join(', ')}] | Offsets truncated: ${offsetsTruncated}`
         : '';
       const continuation = nextOffset === undefined ? '' : ` | Next offset: ${nextOffset}`;
+      const rule = wholeWords === undefined ? '' : ` | Whole words: ${wholeWords}`;
       lines.push(
-        `**Match:** offset ${offset.toLocaleString()} | length ${length.toLocaleString()} | ${laterMatches.toLocaleString()} later${page}${continuation}`,
+        `**Match:** offset ${offset.toLocaleString()} | length ${length.toLocaleString()} | ${laterMatches.toLocaleString()} later${page}${continuation}${rule}`,
       );
       lines.push('');
     }
@@ -381,15 +408,16 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
       lines.push('_End of book._');
     }
 
+    const sameFind = result.match?.wholeWords ? 'the same find, whole_words=true' : 'the same find';
     if (result.match?.nextOffset !== undefined) {
       lines.push('');
       lines.push(
-        `_Call \`gutenberg_get_text\` again with id=${result.id}, the same find, all_matches=true, and offset=${result.match.nextOffset} for the next match page._`,
+        `_Call \`gutenberg_get_text\` again with id=${result.id}, ${sameFind}, all_matches=true, and offset=${result.match.nextOffset} for the next match page._`,
       );
     } else if (result.match && !result.match.offsets && result.match.laterMatches > 0) {
       lines.push('');
       lines.push(
-        `_Call \`gutenberg_get_text\` again with id=${result.id}, the same find, and offset=${result.match.offset + result.match.length} for the next occurrence._`,
+        `_Call \`gutenberg_get_text\` again with id=${result.id}, ${sameFind}, and offset=${result.match.offset + result.match.length} for the next occurrence._`,
       );
     }
 

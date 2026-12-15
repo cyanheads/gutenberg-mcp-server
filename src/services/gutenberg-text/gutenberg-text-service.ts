@@ -6,7 +6,7 @@
  * @module services/gutenberg-text/gutenberg-text-service
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   JsonRpcErrorCode,
@@ -27,7 +27,14 @@ import { bestEffortCache } from '@/services/best-effort-cache.js';
 import { type Book, foldSearchText } from '@/services/gutendex/types.js';
 import { withUpstreamDeadline } from '@/services/upstream-deadline.js';
 import { isRejection } from '@/services/upstream-rejection.js';
-import type { CachedText, FetchedText, PassageMatch, SourceFormat, TextChunk } from './types.js';
+import type {
+  CachedText,
+  FetchedText,
+  PassageMatch,
+  PassageOptions,
+  SourceFormat,
+  TextChunk,
+} from './types.js';
 
 /**
  * Default upstream allowance for direct service callers. The tool supplies an
@@ -80,6 +87,46 @@ function extractLiteraryContent(text: string): string | null {
 
   if (startIdx >= endIdx) return null;
   return text.slice(startIdx, endIdx);
+}
+
+/** The line Gutenberg prints under the release date, in both generated editions. */
+const UPDATED_RE = /^[ \t]*Most recently updated:(.+)$/gm;
+const MONTHS = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+const IsoDate = z.iso.date();
+
+/** `September 1, 2026` as `2026-09-01`, or null for anything that is not a calendar date. */
+function parseHeaderDate(value: string): string | null {
+  const [, month = '', day = '', year] = /^([A-Z][a-z]+) (\d{1,2}), (\d{4})$/.exec(value) ?? [];
+  const monthNumber = String(MONTHS.indexOf(month) + 1).padStart(2, '0');
+  return IsoDate.safeParse(`${year}-${monthNumber}-${day.padStart(2, '0')}`).data ?? null;
+}
+
+/**
+ * The date a file's header says it was last updated, read from the normalized text
+ * before boilerplate is removed. Only the part above the START marker is searched, so
+ * the work itself can never supply the date. Null when the header has no such line,
+ * one that is not a date, or lines that disagree.
+ */
+function headerUpdateDate(text: string): string | null {
+  const header = text.slice(0, START_RE.exec(text)?.index ?? 0);
+  const dates = new Set(
+    Array.from(header.matchAll(UPDATED_RE), ([, value = '']) => parseHeaderDate(value.trim())),
+  );
+  const [date = null] = dates;
+  return dates.size === 1 ? date : null;
 }
 
 /** Normalize CRLF to LF and collapse 3+ consecutive blank lines to 2. */
@@ -140,6 +187,10 @@ const VERSE_CLASS = /(?:^|[\t\n\f\r ])verse(?=$|[\t\n\f\r ])/;
  * whitespace stays as it is, so hard-wrapped prose and cells keep their lines.
  * Verse divs inside a stanza div share a line boundary. Between them, drop the
  * markup's whitespace-only nodes while preserving whitespace inside each line.
+ *
+ * An equation is an image whose `data-tex` holds its TeX, emitted as it stands.
+ * That attribute alone decides: equations can carry an empty `alt`, and figures
+ * carry descriptive ones.
  */
 function htmlToText(html: string): string {
   const chunks: string[] = [];
@@ -176,6 +227,13 @@ function htmlToText(html: string): string {
       excluded = tagName;
     } else if (tagName === 'br') {
       lineBreak();
+    } else if (tagName === 'img') {
+      const tex = attrs.find(({ name }) => name === 'data-tex')?.value;
+      if (tex) {
+        chunks.push(tex);
+        afterBreak = false;
+        afterVerse = false;
+      }
     } else if (BLOCK_TAGS.has(tagName)) {
       let verse = false;
       if (tagName === 'div') {
@@ -278,6 +336,24 @@ function buildPassageKeys(): Uint16Array {
   keys[0x201c] = keys[0x201d] = 0x22; // “ ” read as "
   return keys;
 }
+
+/** Whether `index` falls between the two code units of one character. */
+function splitsCharacter(text: string, index: number): boolean {
+  return (text.codePointAt(index - 1) ?? 0) > 0xffff;
+}
+
+/** The whole character ending at `index`, or `''` at the start of the text. */
+function characterBefore(text: string, index: number): string {
+  return text.slice(Math.max(0, splitsCharacter(text, index - 1) ? index - 2 : index - 1), index);
+}
+
+/** The whole character starting at `index`, or `''` at the end of the text. */
+function characterAt(text: string, index: number): string {
+  return text.slice(index, splitsCharacter(text, index + 1) ? index + 2 : index + 1);
+}
+
+/** A letter, combining mark, or digit. Anything else is a word boundary. */
+const WORD_CHARACTER = /[\p{L}\p{M}\p{Nd}]/u;
 
 /**
  * Build the direct HTTPS cache-path URL for a book's generated UTF-8 plain text
@@ -647,6 +723,7 @@ export class GutenbergTextService {
 
     // Normalize CRLF → LF and collapse blank lines
     text = normalizeWhitespace(text);
+    const textUpdated = headerUpdateDate(text);
 
     // Extract literary content between START/END markers
     const extracted = extractLiteraryContent(text);
@@ -658,7 +735,7 @@ export class GutenbergTextService {
     }
     // If no markers found (rare), use the full processed text as-is
 
-    return { text, sourceFormat: format };
+    return { text, textUpdated, sourceFormat: format };
   }
 
   /**
@@ -673,7 +750,7 @@ export class GutenbergTextService {
     ctx: Context,
     deadlineAtMs = Date.now() + READING_UPSTREAM_BUDGET_MS,
   ): Promise<CachedText> {
-    const cacheKey = `gutenberg/text/v5/${id}`;
+    const cacheKey = `gutenberg/text/v6/${id}`;
 
     const cached = await ctx.state.get<CachedText>(cacheKey);
     if (cached) {
@@ -720,11 +797,7 @@ export class GutenbergTextService {
       throw this.invalidResponse(id, ctx);
     }
 
-    const entry: CachedText = {
-      text: processed.text,
-      sourceFormat: processed.sourceFormat,
-      title: book.title,
-    };
+    const entry: CachedText = { ...processed, title: book.title };
 
     await bestEffortCache(ctx, cacheKey, entry, TEXT_TTL_SECONDS);
     return entry;
@@ -740,12 +813,17 @@ export class GutenbergTextService {
    * `find` throws on long input, goes super-linear on periodic text under Bun, and
    * can start a match before `from` inside a surrogate pair. No abort can arrive
    * while the scan holds the event loop, so the caller checks its signal first.
+   *
+   * `wholeWords` drops a match with word characters on both sides of either edge.
+   * Keys that compare equal are both word characters or neither, so `find` settles
+   * the inner side once. A dropped match falls back as a mismatch does, which keeps
+   * an overlapping valid match reachable and the pass linear.
    */
   findPassage(
     { text }: CachedText,
     find: string,
     from: number,
-    allMatches = false,
+    { allMatches = false, wholeWords = false }: PassageOptions = {},
   ): PassageMatch | undefined {
     passageKeys ??= buildPassageKeys();
     const keys = passageKeys;
@@ -767,6 +845,9 @@ export class GutenbergTextService {
       if (pattern[index] === pattern[matched]) matched += 1;
       fallback[index] = matched;
     }
+
+    const opensInWord = wholeWords && WORD_CHARACTER.test(characterAt(find, 0));
+    const closesInWord = wholeWords && WORD_CHARACTER.test(characterBefore(find, find.length));
 
     /** Stored-text start of the last `size` keys, a ring indexed by key count. */
     const starts = new Int32Array(size);
@@ -790,21 +871,34 @@ export class GutenbergTextService {
 
       while (matched > 0 && key !== pattern[matched]) matched = fallback[matched - 1] as number;
       if (key === pattern[matched]) matched += 1;
-      if (matched === size) {
-        matched = 0;
-        if (matchCount === 0) {
-          firstOffset = starts[(keyCount - size) % size] as number;
-          firstLength = position - firstOffset;
-        }
-        if (matchCount < MATCH_PAGE_SIZE && offsets) {
-          offsets.push(starts[(keyCount - size) % size] as number);
-          pageEnd = position;
-        }
-        matchCount += 1;
+      if (matched < size) continue;
+
+      const matchStart = starts[(keyCount - size) % size] as number;
+      if (
+        (opensInWord && WORD_CHARACTER.test(characterBefore(text, matchStart))) ||
+        (closesInWord && WORD_CHARACTER.test(characterAt(text, position)))
+      ) {
+        matched = fallback[size - 1] as number;
+        continue;
       }
+      matched = 0;
+      if (matchCount === 0) {
+        firstOffset = matchStart;
+        firstLength = position - matchStart;
+      }
+      if (matchCount < MATCH_PAGE_SIZE && offsets) {
+        offsets.push(matchStart);
+        pageEnd = position;
+      }
+      matchCount += 1;
     }
     if (matchCount === 0) return undefined;
-    const first = { offset: firstOffset, length: firstLength, laterMatches: matchCount - 1 };
+    const first = {
+      offset: firstOffset,
+      length: firstLength,
+      laterMatches: matchCount - 1,
+      ...(wholeWords && { wholeWords }),
+    };
     if (offsets) {
       const offsetsTruncated = matchCount > MATCH_PAGE_SIZE;
       return {
@@ -822,12 +916,17 @@ export class GutenbergTextService {
    * trimming (backtracks up to 500 chars to the nearest \n\n to avoid mid-paragraph cuts).
    * A chunk starting at a passage match passes its length: trimming stops at the match
    * end, while `limit` still applies, so a limit below the length cuts the match short.
+   *
+   * Positions count UTF-16 code units, and a chunk never splits a character: an offset
+   * inside one starts at that character, and an end inside one backs up a unit, or
+   * takes the whole character when backing up would leave nothing.
    */
   chunkText(cached: CachedText, offset: number, limit: number, matchLength = 0): TextChunk {
     const { text, sourceFormat, title } = cached;
     const totalChars = text.length;
 
-    const rawEnd = Math.min(offset + limit, totalChars);
+    const start = splitsCharacter(text, offset) ? offset - 1 : offset;
+    const rawEnd = Math.min(start + limit, totalChars);
     let end = rawEnd;
 
     // Soft paragraph-boundary trim: if not at EOF, backtrack to nearest \n\n
@@ -837,16 +936,18 @@ export class GutenbergTextService {
       const lastBreak = slice.lastIndexOf('\n\n');
       if (lastBreak !== -1) {
         end = searchStart + lastBreak + 2; // include the double-newline in the chunk
+      } else if (splitsCharacter(text, rawEnd)) {
+        end = rawEnd - 1 > start ? rawEnd - 1 : rawEnd + 1;
       }
     }
 
-    const chunk = text.slice(offset, end);
+    const chunk = text.slice(start, end);
     const length = chunk.length;
-    const remainingChars = Math.max(0, totalChars - offset - length);
+    const remainingChars = Math.max(0, totalChars - start - length);
 
     return {
       text: chunk,
-      offset,
+      offset: start,
       length,
       totalChars,
       remainingChars,

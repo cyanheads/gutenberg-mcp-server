@@ -25,6 +25,7 @@ import {
 import type { CachedText } from '@/services/gutenberg-text/types.js';
 import { GutendexService, initGutendexService } from '@/services/gutendex/gutendex-service.js';
 import type { Book } from '@/services/gutendex/types.js';
+import { stallingResponder } from '../../helpers/stalling-responder.js';
 
 /** Host the stubbed mirror answers on. No real request ever leaves the suite. */
 const MIRROR_HOST = 'https://mirror.test';
@@ -40,16 +41,13 @@ function makeService(): GutenbergTextService {
   });
 }
 
-/** An upstream that accepts the request and never answers until aborted. */
-function stallingResponder(request: Request): Promise<Response> {
-  return new Promise((_resolve, reject) => {
-    if (request.signal.aborted) {
-      reject(request.signal.reason);
-      return;
-    }
-    request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true });
-  });
-}
+/** A plain-text cache entry holding `text`, as the passage and chunk tests read it. */
+const cachedOf = (text: string): CachedText => ({
+  text,
+  sourceFormat: 'text/plain; charset=utf-8',
+  title: 'T',
+  textUpdated: null,
+});
 
 const book: Book = {
   id: BOOK_ID,
@@ -564,7 +562,7 @@ describe('GutenbergTextService — mirror ladder', () => {
   it('does not serve an entry cached under the previous text key', async () => {
     http.route({ match: RESOLVED_URL, respond: () => new Response(MIRROR_FILE) });
     const ctx = createMockContext({ errors: gutenbergGetText.errors });
-    await ctx.state.set(`gutenberg/text/v4/${BOOK_ID}`, {
+    await ctx.state.set(`gutenberg/text/v5/${BOOK_ID}`, {
       text: 'text from the previous processing version',
       sourceFormat: 'text/plain; charset=utf-8',
       title: book.title,
@@ -703,7 +701,7 @@ describe('GutenbergTextService — mirror ladder', () => {
     const entry = await makeService().fetchAndCacheText(book, BOOK_ID, ctx);
     expect(entry.text).toBe('It is a truth universally acknowledged.');
     expect(warning.mock.calls).toEqual([
-      ['Cache write failed', { cacheKey: `gutenberg/text/v5/${BOOK_ID}` }],
+      ['Cache write failed', { cacheKey: `gutenberg/text/v6/${BOOK_ID}` }],
     ]);
   });
 });
@@ -1499,7 +1497,7 @@ describe('GutenbergTextService — HTML entity decoding', () => {
 
 describe('GutenbergTextService.chunkText — ordinary reads', () => {
   const TEXT = `${'a'.repeat(10)}\n\n${'b'.repeat(10)}\n\n${'c'.repeat(10)}`;
-  const cached = { text: TEXT, sourceFormat: 'text/plain; charset=utf-8', title: 'T' } as const;
+  const cached = cachedOf(TEXT);
 
   it.each([
     ['ends on a paragraph break', 0, 12, 'aaaaaaaaaa\n\n'],
@@ -1527,6 +1525,60 @@ describe('GutenbergTextService.chunkText — ordinary reads', () => {
     const text = `${'a'.repeat(100)}\n\n${'b'.repeat(600)}`;
     const chunk = makeService().chunkText({ ...cached, text }, 0, 650);
     expect(chunk.length).toBe(650);
+  });
+});
+
+// ── Whole characters at chunk edges (#78) ────────────────────────────────────
+
+describe('GutenbergTextService.chunkText — supplementary characters', () => {
+  /** `𝄐` (U+1D110) is two UTF-16 code units, at 1 and 2. */
+  const FERMATA = ' 𝄐, held';
+  const read = (text: string, offset: number, limit: number, matchLength?: number) => {
+    const chunk = makeService().chunkText(cachedOf(text), offset, limit, matchLength);
+    expect(chunk.length).toBe(chunk.text.length);
+    expect(chunk.remainingChars).toBe(text.length - chunk.offset - chunk.length);
+    return [chunk.offset, chunk.text];
+  };
+
+  it.each([
+    ['moves an end inside a character back one unit', 0, 2, [0, ' ']],
+    ['reads the whole character next', 1, 2, [1, '𝄐']],
+    ['moves the end forward when backing up would empty the chunk', 1, 1, [1, '𝄐']],
+    ['starts an offset inside a character at that character', 2, 2, [1, '𝄐']],
+    ['counts limit from the character it moved back to', 2, 3, [1, '𝄐,']],
+    ['returns the whole character for an offset inside it at limit 1', 2, 1, [1, '𝄐']],
+    ['keeps an end just past a character', 0, 3, [0, ' 𝄐']],
+    ['keeps an offset just past a character', 3, 2, [3, ', ']],
+  ])('%s', (_name, offset, limit, expected) => {
+    expect(read(FERMATA, offset, limit)).toEqual(expected);
+  });
+
+  it('keeps a character that ends the text whole from either of its units', () => {
+    expect(read('end 𝄐', 4, 1)).toEqual([4, '𝄐']);
+    expect(read('end 𝄐', 5, 20_000)).toEqual([4, '𝄐']);
+  });
+
+  it('ends a match cut short by limit on a whole character', () => {
+    expect(read('𝒜𝒷𝒸 and on', 0, 3, 6)).toEqual([0, '𝒜']);
+    expect(read('𝒜𝒷𝒸 and on', 0, 1, 6)).toEqual([0, '𝒜']);
+  });
+
+  it('rebuilds the text from offset + length at every limit, with no empty or split chunk', () => {
+    const text = `𝄐𝄐a𝄐\n\n𝄐b\n\n𝒜𝒷${'𝄐'.repeat(9)}\n\nend𝄐`;
+    for (let limit = 1; limit <= text.length + 1; limit++) {
+      let offset = 0;
+      let rebuilt = '';
+      while (offset < text.length) {
+        const chunk = makeService().chunkText(cachedOf(text), offset, limit);
+        expect(chunk.offset).toBe(offset);
+        expect(chunk.length).toBeGreaterThan(0);
+        expect(chunk.length).toBeLessThanOrEqual(Math.max(2, limit));
+        expect(chunk.text.isWellFormed()).toBe(true);
+        rebuilt += chunk.text;
+        offset = chunk.offset + chunk.length;
+      }
+      expect(rebuilt).toBe(text);
+    }
   });
 });
 
@@ -1597,11 +1649,7 @@ describe('GutenbergTextService — whitespace that stays', () => {
 
 describe('GutenbergTextService.findPassage', () => {
   const locate = (text: string, find: string, from = 0) =>
-    makeService().findPassage(
-      { text, sourceFormat: 'text/plain; charset=utf-8', title: 'T' },
-      find,
-      from,
-    );
+    makeService().findPassage(cachedOf(text), find, from);
 
   it.each([
     ['folds case', 'Well, Prince, so', 'WELL, PRINCE', { offset: 0, length: 12, laterMatches: 0 }],
@@ -1707,10 +1755,9 @@ describe('GutenbergTextService.findPassage', () => {
     (_name, buildText, buildFind, expected) => {
       const measure = (size: number) => {
         const units = Math.ceil(size / 4);
-        const text = buildText(units);
+        const cached = cachedOf(buildText(units));
         const find = buildFind(units);
         const service = makeService();
-        const cached = { text, sourceFormat: 'text/plain; charset=utf-8', title: 'T' } as const;
         const start = process.threadCpuUsage();
         let match: unknown;
         for (let i = 0; i < 32; i++) match = service.findPassage(cached, find, 0);
@@ -1731,10 +1778,135 @@ describe('GutenbergTextService.findPassage', () => {
   );
 });
 
+// ── Whole-word matching (#82) ────────────────────────────────────────────────
+
+describe('GutenbergTextService.findPassage — whole words', () => {
+  const locate = (text: string, find: string, from = 0, allMatches = false) =>
+    makeService().findPassage(cachedOf(text), find, from, { allMatches, wholeWords: true });
+
+  it.each([
+    ['inside italic underscores', '_mist_', 'mist', 1],
+    ['before a hyphen', 'mist-laden', 'mist', 0],
+    ['before an apostrophe', 'mist’s', 'mist', 0],
+    ['before and after an em dash', 'fog—mist—rain', 'mist', 4],
+    ['at both ends of the text', 'mist', 'mist', 0],
+    ['across a line break, in another case', 'the Thick\nMIST fell', 'thick mist', 4],
+    ['a phrase ending in punctuation before a letter', 'mist,and', 'mist,', 0],
+    ['a phrase opening with punctuation after a letter', 'x(mist) ', '(mist)', 1],
+    ['before a supplementary symbol', 'mist😀', 'mist', 0],
+    ['after a supplementary symbol', '😀mist', 'mist', 2],
+    ['past a rejected overlapping candidate', 'xmist mist mist', 'mist mist', 6],
+    ['past a rejected candidate sharing a prefix', 'aab aa aab', 'aab', 0],
+  ])('matches %s', (_name, text, find, offset) => {
+    expect(locate(text, find)?.offset).toBe(offset);
+  });
+
+  it.each([
+    ['before a letter', 'mists', 'mist'],
+    ['after a letter', 'amist', 'mist'],
+    ['before a digit', 'mist2', 'mist'],
+    ['before a non-ASCII digit', 'mist٣', 'mist'],
+    ['before a combining mark', 'mist́', 'mist'],
+    ['after a letter outside ASCII', 'émist', 'mist'],
+    ['before a supplementary letter', 'mist𝒜', 'mist'],
+    ['after a supplementary letter', '𝒜mist', 'mist'],
+    ['with a supplementary letter at its own edge', 'x𝒜y', '𝒜'],
+    ['at only one good edge of a phrase', 'the mistaken', 'the mist'],
+  ])('rejects a match %s', (_name, text, find) => {
+    expect(locate(text, find)).toBeUndefined();
+  });
+
+  it('reads the character before from, so a mid-word start is no boundary', () => {
+    expect(locate('xmist mist', 'mist', 1)?.offset).toBe(6);
+    expect(locate('𝒜mist mist', 'mist', 2)?.offset).toBe(7);
+    expect(locate(' mist', 'mist', 1)?.offset).toBe(1);
+  });
+
+  it('counts and lists only whole words, and says the rule applied', () => {
+    const text = 'mist mistaken _mist_ amist mist.';
+    expect(locate(text, 'mist', 0, true)).toEqual({
+      offset: 0,
+      length: 4,
+      laterMatches: 2,
+      offsets: [0, 15, 27],
+      offsetsTruncated: false,
+      wholeWords: true,
+    });
+    expect(locate(text, 'mist')).toEqual({
+      offset: 0,
+      length: 4,
+      laterMatches: 2,
+      wholeWords: true,
+    });
+  });
+
+  it('pages to the same offsets as one uninterrupted scan', () => {
+    const unit = 'mists mist, mist2 mist\nmist ';
+    const text = unit.repeat(90);
+    const expected = Array.from({ length: 90 }, (_, index) =>
+      [6, 18, 23].map((at) => index * unit.length + at),
+    ).flat();
+    const listed: number[] = [];
+    const counts: number[] = [];
+    for (let from: number | undefined = 0; from !== undefined; ) {
+      const page = locate(text, 'mist', from, true);
+      counts.push(page?.laterMatches ?? -1);
+      listed.push(...(page?.offsets ?? []));
+      from = page?.nextOffset;
+    }
+    expect(listed).toEqual(expected);
+    expect(counts).toEqual([269, 169, 69]);
+  });
+
+  it('matches substrings, with no wholeWords field, when the rule is off', () => {
+    const cached = cachedOf('mistaken mist');
+    const substring = { offset: 0, length: 4, laterMatches: 1 };
+    expect(makeService().findPassage(cached, 'mist', 0)).toEqual(substring);
+    expect(makeService().findPassage(cached, 'mist', 0, { wholeWords: false })).toEqual(substring);
+  });
+
+  /** Every shape rejects each candidate it reaches, so the scan never resets. */
+  it.each([
+    ['a word run no candidate leaves', (n: number) => 'e'.repeat(n * 4), () => 'e'],
+    [
+      'periodic candidates as long as the find',
+      (n: number) => 'ab'.repeat(n * 2),
+      (n: number) => 'ab'.repeat(n),
+    ],
+    ['one long line ending in a break', (n: number) => `${'a1 x'.repeat(n)}1\ny`, () => '1 x'],
+    ['breaks throughout', (n: number) => `${'  \r\n'.repeat(n)}zz`, () => 'z'],
+    ['supplementary letters', (n: number) => '𝒜'.repeat(n * 2), () => '𝒜'],
+  ])(
+    'bounds scan CPU growth over a 64× span: %s',
+    (_name, buildText, buildFind) => {
+      const measure = (size: number) => {
+        const units = Math.ceil(size / 4);
+        const cached = cachedOf(buildText(units));
+        const find = buildFind(units);
+        const service = makeService();
+        const start = process.threadCpuUsage();
+        let match: unknown;
+        for (let i = 0; i < 32; i++)
+          match = service.findPassage(cached, find, 0, { wholeWords: true });
+        const elapsed = process.threadCpuUsage(start);
+        expect(match).toBeUndefined();
+        return elapsed.user + elapsed.system;
+      };
+      measure(5000);
+      const baseline = measure(5000);
+      expect(baseline).toBeGreaterThan(0);
+      for (let size = 10000; size <= 320000; size *= 2) {
+        const cpu = measure(size);
+        expect(cpu).toBeLessThan(2_000_000);
+        expect(cpu / baseline).toBeLessThan(256);
+      }
+    },
+    0,
+  );
+});
+
 describe('GutenbergTextService.chunkText — a matched passage', () => {
   const TAIL = 'y'.repeat(600);
-  const cachedOf = (text: string) =>
-    ({ text, sourceFormat: 'text/plain; charset=utf-8', title: 'T' }) as const;
 
   it('never trims inside the match', () => {
     const text = `one\n\ntwo ${TAIL}`;
@@ -2301,4 +2473,199 @@ describe('GutenbergTextService — line breaks on the HTML path', () => {
       80_000,
     );
   }, 30000);
+});
+
+// ── Equations on the HTML path (#74) ─────────────────────────────────────────
+
+describe('GutenbergTextService — equations on the HTML path', () => {
+  let http: FetchMockHarness;
+
+  const storedHtml = async (html: string) => (await fetchHtmlEntry(http, html)).text.trim();
+
+  beforeEach(() => {
+    http = createFetchMock();
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('reads inline variables and a display equation where book 79044 prints them', async () => {
+    const html = [
+      '<p>simplest analogy of all is that derived from the method of description,',
+      String.raw`<img alt="r" data-tex="\({r}\)" src="images/8.svg" style="width: 1.02ex;" id="img_images_8.svg"> and <img alt="r prime" data-tex="\({r'}\)" src="images/9.svg" id="img_images_9.svg"> being the radients to any point of the curve from the`,
+      'two foci.',
+      String.raw`<span class="align-center"><img alt="m r plus n r Superscript prime Baseline equals constant comma" data-tex="\[ m r+n r^{\prime}=\text {constant}, \]" src="images/10.svg" id="img_images_10.svg"></span>`,
+      'which, in fact, at once expresses it.</p>',
+    ].join('\n');
+    expect(await storedHtml(html)).toBe(
+      [
+        'simplest analogy of all is that derived from the method of description,',
+        String.raw`\({r}\) and \({r'}\) being the radients to any point of the curve from the`,
+        'two foci.',
+        String.raw`\[ m r+n r^{\prime}=\text {constant}, \]`,
+        'which, in fact, at once expresses it.',
+      ].join('\n'),
+    );
+  });
+
+  it('reads an equation with an empty alt, its own spaces kept, as book 41654 prints one', async () => {
+    const html = [
+      '<p>the series of',
+      'whole numbers,',
+      String.raw`<span class="align-center"><img alt="" data-tex=" 1,\ 2,\ 3,\ 4,\ \dots\ \text{etc.} " src="images/1.svg" id="img_images_1.svg"></span>`,
+      '<span class="pagenum" id="Page_2">[Pg 2]</span>',
+      'Probably only</p>',
+    ].join('\n');
+    expect(await storedHtml(html)).toBe(
+      `the series of\nwhole numbers,\n${String.raw` 1,\ 2,\ 3,\ 4,\ \dots\ \text{etc.} `}\n[Pg 2]\nProbably only`,
+    );
+  });
+
+  it.each([
+    [
+      'keeps the space after one that follows a <br>',
+      '<p>a<br>\n<img alt="" data-tex="x"> is b</p>',
+      'a\nx is b',
+    ],
+    [
+      'decodes its character references once',
+      '<p><img data-tex="a &lt; b &amp;amp; c&#39;"></p>',
+      "a < b &amp; c'",
+    ],
+    [
+      'reads one inside a table cell',
+      '<table><tr><td><img data-tex="x"></td><td>= 1</td></tr></table>',
+      'x\t= 1',
+    ],
+    [
+      'reads one between verse lines',
+      '<div class="stanza"><div class="verse">a</div><img data-tex="x"> b<div class="verse">c</div></div>',
+      'a\nx b\nc',
+    ],
+    ['reads a self-closing tag in capitals', '<p>a <IMG ALT="y" DATA-TEX="x"/> b</p>', 'a x b'],
+  ])('%s', async (_name, html, expected) => {
+    expect(await storedHtml(html)).toBe(expected);
+  });
+
+  it.each([
+    ['a cover', '<img alt="Title page of the book" src="images/cover.jpg">'],
+    ['a decorative image', '<img alt="decorative" src="images/i_001.jpg">'],
+    [
+      'a formula image with no TeX',
+      '<img alt="12" class="frac middle" src="images/21076-t3x.png">',
+    ],
+    ['an empty data-tex', '<img alt="x" data-tex="">'],
+    ['an equation inside a template', '<template><img alt="x" data-tex="x"></template>'],
+  ])('emits nothing for %s', async (_name, image) => {
+    expect(await storedHtml(`<p>before ${image}after</p>`)).toBe('before after');
+  });
+
+  it('finds a passage across an equation, in the coordinates of the stored text', async () => {
+    const entry = await fetchHtmlEntry(http, '<p>If <img data-tex="\\(x\\)"> be small</p>');
+    expect(makeService().findPassage(entry, 'if \\(x\\) be', 0)).toMatchObject({ length: 11 });
+  });
+});
+
+// ── The date in the source header (#81) ──────────────────────────────────────
+
+describe('GutenbergTextService — text update date', () => {
+  let http: FetchMockHarness;
+
+  /** A plain-text edition whose header prints `lines` under its release date. */
+  const plainFile = (lines: string[], work = 'It is a truth universally acknowledged.') =>
+    [
+      'The Project Gutenberg eBook of Pride and Prejudice',
+      '    ',
+      'Title: Pride and Prejudice',
+      '',
+      'Release date: June 1, 1998 [eBook #1342]',
+      ...lines,
+      '',
+      'Language: English',
+      '',
+      '*** START OF THE PROJECT GUTENBERG EBOOK PRIDE AND PREJUDICE ***',
+      work,
+      '*** END OF THE PROJECT GUTENBERG EBOOK PRIDE AND PREJUDICE ***',
+    ].join('\r\n');
+  const updated = (date: string) => `                Most recently updated: ${date}`;
+
+  const fetchPlain = async (file: string) => {
+    http.route({ match: RESOLVED_URL, respond: () => new Response(file) });
+    return await makeService().fetchAndCacheText(
+      book,
+      BOOK_ID,
+      createMockContext({ errors: gutenbergGetText.errors }),
+    );
+  };
+
+  beforeEach(() => {
+    http = createFetchMock();
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it.each([
+    ['a one-digit day', ['September 1, 2026'], '2026-09-01'],
+    ['a two-digit day', ['October 22, 2024'], '2024-10-22'],
+    ['a leap day', ['February 29, 2024'], '2024-02-29'],
+    ['the same date twice', ['March 14, 2018', 'March 14, 2018'], '2018-03-14'],
+    ['no update line', [], null],
+    ['two different dates', ['March 14, 2018', 'March 15, 2018'], null],
+    ['a date beside one it cannot read', ['March 14, 2018', 'Spring 2019'], null],
+    ['an impossible date', ['February 30, 2026'], null],
+    ['an unknown month', ['Septembre 1, 2026'], null],
+    ['words after the date', ['September 1, 2026 (second issue)'], null],
+  ])('reads %s', async (_name, dates, expected) => {
+    const entry = await fetchPlain(plainFile(dates.map(updated)));
+    expect(entry.textUpdated).toBe(expected);
+    expect(entry.text).toBe('It is a truth universally acknowledged.');
+  });
+
+  it('never takes a date from the work itself', async () => {
+    const work = `Most recently updated: May 5, 1905`;
+    expect((await fetchPlain(plainFile([], work))).textUpdated).toBeNull();
+    http.reset();
+    const entry = await fetchPlain(plainFile([updated('September 1, 2026')], work));
+    expect(entry.textUpdated).toBe('2026-09-01');
+    expect(entry.text).toBe(work);
+  });
+
+  it('leaves the date unknown when no START marker ends a header', async () => {
+    const file = `${updated('September 1, 2026')}\n\nMarkerless prose.`;
+    expect((await fetchPlain(file)).textUpdated).toBeNull();
+  });
+
+  it('reads the HTML edition’s own date, which can differ from the plain text’s', async () => {
+    const entry = await fetchHtmlEntry(
+      http,
+      [
+        '<html><head><title>Most recently updated: May 5, 1905</title></head><body><header>',
+        '<p><strong>Release date</strong>: June 1, 1998 [eBook #1342]<br>',
+        '                Most recently updated: September 29, 2026</p>',
+        '<div id="pg-start-separator">',
+        '<span>*** START OF THE PROJECT GUTENBERG EBOOK PRIDE AND PREJUDICE ***</span>',
+        '</div></header><p>It is a truth.</p>',
+        '<div>*** END OF THE PROJECT GUTENBERG EBOOK PRIDE AND PREJUDICE ***</div></body></html>',
+      ].join('\n'),
+    );
+    expect(entry).toMatchObject({ text: 'It is a truth.', textUpdated: '2026-09-29' });
+  });
+
+  it('serves the date from the cache', async () => {
+    http.route({
+      match: RESOLVED_URL,
+      respond: () => new Response(plainFile([updated('September 1, 2026')])),
+    });
+    const ctx = createMockContext({ errors: gutenbergGetText.errors });
+    const service = makeService();
+    await service.fetchAndCacheText(book, BOOK_ID, ctx);
+    const cached = await service.fetchAndCacheText(book, BOOK_ID, ctx);
+    expect(cached.textUpdated).toBe('2026-09-01');
+    expect(http.calls).toHaveLength(1);
+  });
 });

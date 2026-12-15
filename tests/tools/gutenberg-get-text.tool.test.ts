@@ -15,7 +15,7 @@ import fc from 'fast-check';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gutenbergGetText } from '@/mcp-server/tools/definitions/gutenberg-get-text.tool.js';
 import { GutenbergTextService } from '@/services/gutenberg-text/gutenberg-text-service.js';
-import type { CachedText } from '@/services/gutenberg-text/types.js';
+import type { CachedText, PassageOptions } from '@/services/gutenberg-text/types.js';
 import type { Book } from '@/services/gutendex/types.js';
 import {
   ACTIVE_MARKDOWN,
@@ -98,6 +98,7 @@ const cachedText: CachedText = {
   text: LITERARY_TEXT,
   sourceFormat: 'text/plain; charset=utf-8',
   title: 'Frankenstein',
+  textUpdated: null,
 };
 
 /** The real service class, so chunking and matching run unmocked. */
@@ -122,8 +123,8 @@ beforeEach(() => {
       realTextService().chunkText(cached, offset, limit, matchLength),
   );
   mockTextService.findPassage.mockImplementation(
-    (cached: CachedText, find: string, from: number, allMatches?: boolean) =>
-      realTextService().findPassage(cached, find, from, allMatches),
+    (cached: CachedText, find: string, from: number, options?: PassageOptions) =>
+      realTextService().findPassage(cached, find, from, options),
   );
 });
 
@@ -153,7 +154,7 @@ describe('gutenbergGetText — happy path', () => {
     });
     mockTextService.fetchAndCacheText.mockImplementation(
       async (book: Book, id: number, ctx: Context) => {
-        await ctx.state.set(`gutenberg/text/v5/${id}`, {
+        await ctx.state.set(`gutenberg/text/v6/${id}`, {
           ...cachedText,
           title: 'Peter Pan : $b [Peter and Wendy]',
         });
@@ -286,6 +287,23 @@ describe('gutenbergGetText — happy path', () => {
   });
 });
 
+// ── Text update date (#81) ───────────────────────────────────────────────────
+
+describe('gutenbergGetText — text update date', () => {
+  it.each([
+    ['2026-09-01', 'Text last updated: 2026-09-01'],
+    [null, 'Text last updated: Not available'],
+  ])('carries %j to both surfaces on every chunk', async (textUpdated, line) => {
+    mockGutendexService.getBook.mockResolvedValue({ ...textBook, release_date: '1998-06-01' });
+    mockTextService.fetchAndCacheText.mockResolvedValue({ ...cachedText, textUpdated });
+    for (const args of [{}, { offset: 20, limit: 10 }, { find: 'enterprise' }]) {
+      const result = await runToolContract(gutenbergGetText, { id: 84, ...args });
+      expect(gutenbergGetText.output.parse(result.structuredContent).textUpdated).toBe(textUpdated);
+      expect(contentText(result)).toContain(line);
+    }
+  });
+});
+
 // ── Offset/limit chunking ────────────────────────────────────────────────────
 
 describe('gutenbergGetText — offset/limit chunking', () => {
@@ -294,6 +312,7 @@ describe('gutenbergGetText — offset/limit chunking', () => {
     text: LONG_TEXT,
     sourceFormat: 'text/plain; charset=utf-8',
     title: 'Long Book',
+    textUpdated: null,
   };
   const longBook = { ...textBook, title: 'Long Book' };
 
@@ -364,6 +383,7 @@ describe('gutenbergGetText — offset/limit chunking', () => {
       text: bigText,
       sourceFormat: 'text/plain; charset=utf-8',
       title: 'Big',
+      textUpdated: null,
     };
     mockTextService.fetchAndCacheText.mockResolvedValue(bigCached);
 
@@ -401,6 +421,7 @@ describe('gutenbergGetText — find', () => {
     text: PASSAGE_BOOK,
     sourceFormat: 'text/plain; charset=utf-8',
     title: 'Frankenstein',
+    textUpdated: null,
   };
 
   const wire = (result: { content?: unknown }) => JSON.stringify(result.content);
@@ -724,6 +745,116 @@ describe('gutenbergGetText — find', () => {
     expect(result.structuredContent).toMatchObject({
       error: { code: JsonRpcErrorCode.RequestCancelled },
     });
+  });
+});
+
+// ── Whole-word matching (#82) ────────────────────────────────────────────────
+
+describe('gutenbergGetText — whole_words', () => {
+  const read = async (text: string, args: object) => {
+    mockGutendexService.getBook.mockResolvedValue(textBook);
+    mockTextService.fetchAndCacheText.mockResolvedValue({ ...cachedText, text });
+    const result = await runToolContract(gutenbergGetText, { id: 84, limit: 1, ...args });
+    return { result, content: contentText(result) };
+  };
+
+  it('walks whole-word occurrences by the printed next-occurrence line', async () => {
+    const text = 'mistaken mist, mists, _mist_ mist2';
+    const first = await read(text, { find: 'mist', whole_words: true });
+    expect(first.result.structuredContent).toMatchObject({
+      offset: 9,
+      match: { offset: 9, length: 4, laterMatches: 1, wholeWords: true },
+    });
+    expect(first.content).toContain('the same find, whole_words=true, and offset=13 for the next');
+
+    const second = await read(text, { find: 'mist', whole_words: true, offset: 13 });
+    expect(second.result.structuredContent).toMatchObject({
+      match: { offset: 23, length: 4, laterMatches: 0, wholeWords: true },
+    });
+    expect(second.content).not.toContain('next occurrence');
+  });
+
+  it('pages whole-word offsets by the printed next-page line', async () => {
+    const text = 'mists mist '.repeat(101);
+    const args = { find: 'mist', all_matches: true, whole_words: true };
+    const first = await read(text, args);
+    const offsets = Array.from({ length: 101 }, (_, index) => index * 11 + 6);
+    expect(first.result.structuredContent).toMatchObject({
+      match: { offsets: offsets.slice(0, 100), laterMatches: 100, nextOffset: 1099 },
+    });
+    expect(first.content).toContain(
+      'the same find, whole_words=true, all_matches=true, and offset=1099 for the next match page',
+    );
+
+    const second = await read(text, { ...args, offset: 1099 });
+    expect(second.result.structuredContent).toMatchObject({
+      match: { offsets: [1106], laterMatches: 0, offsetsTruncated: false, wholeWords: true },
+    });
+  });
+
+  it('fails a phrase found only inside longer words, and says why', async () => {
+    const { result, content } = await read('mistaken mists', { find: 'mist', whole_words: true });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'passage_not_found' } },
+    });
+    expect(content).toContain('no whole-word occurrence of the passage');
+    expect(content).toContain('With whole_words, a phrase found only inside longer words');
+  });
+
+  it('matches inside longer words, with no wholeWords on either surface, when false', async () => {
+    const omitted = await read('mistaken mist', { find: 'mist' });
+    const off = await read('mistaken mist', { find: 'mist', whole_words: false });
+    expect(off).toEqual(omitted);
+    expect(gutenbergGetText.output.parse(off.result.structuredContent).match).toEqual({
+      offset: 0,
+      length: 4,
+      laterMatches: 1,
+    });
+    expect(off.content).not.toMatch(/whole/i);
+  });
+
+  it.each([{}, { find: ' ' }])('is ignored on the ordinary read %j', async (args) => {
+    const plain = await read('mistaken mist', args);
+    expect(await read('mistaken mist', { ...args, whole_words: true })).toEqual(plain);
+    expect(plain.result.structuredContent).not.toHaveProperty('match');
+  });
+
+  it('rejects a whole_words value that is not a boolean at the input boundary', () => {
+    const result = gutenbergGetText.input.safeParse({ id: 84, find: 'mist', whole_words: 'yes' });
+    expect(result.error?.issues).toMatchObject([{ code: 'invalid_type', path: ['whole_words'] }]);
+  });
+});
+
+// ── Whole characters (#78) ───────────────────────────────────────────────────
+
+describe('gutenbergGetText — supplementary characters', () => {
+  const read = async (args: object) => {
+    mockGutendexService.getBook.mockResolvedValue(textBook);
+    mockTextService.fetchAndCacheText.mockResolvedValue({ ...cachedText, text: 'a 𝄐, held' });
+    const result = await runToolContract(gutenbergGetText, { id: 84, ...args });
+    return {
+      ...gutenbergGetText.output.parse(result.structuredContent),
+      page: contentText(result),
+    };
+  };
+
+  it('continues past a character at the chunk edge without splitting it on either surface', async () => {
+    const before = await read({ offset: 1, limit: 2 });
+    expect(before).toMatchObject({ offset: 1, length: 1, text: ' ', hasMore: true });
+    expect(before.page).toContain('offset=2 to read the next chunk');
+
+    const at = await read({ offset: 2, limit: 1 });
+    expect(at).toMatchObject({ offset: 2, length: 2, text: '𝄐', appliedLimit: 1 });
+    expect(at.page).toContain('```text\n𝄐\n```');
+    expect(at.page).toContain('offset=4 to read the next chunk');
+  });
+
+  it('reports the character start for an offset inside it', async () => {
+    const inside = await read({ offset: 3, limit: 2 });
+    expect(inside).toMatchObject({ offset: 2, length: 2, text: '𝄐', totalChars: 10 });
+    expect(inside.remainingChars).toBe(6);
+    expect(inside.page).toContain('**Characters 2–3 of 10** | Length: 2 UTF-16 code units');
   });
 });
 
@@ -1070,6 +1201,7 @@ describe('gutenbergGetText — format()', () => {
     totalChars: 448000,
     remainingChars: 447962,
     hasMore: true,
+    textUpdated: '2026-02-10' as string | null,
     provenance:
       'Project Gutenberg eBook #84: Frankenstein — https://www.gutenberg.org/ebooks/84 — License: www.gutenberg.org/license',
     sourceFormat: 'text/plain; charset=utf-8' as const,
@@ -1116,8 +1248,9 @@ describe('gutenbergGetText — format()', () => {
     offset: 6620,
     match: { offset: 6620, length: 79, laterMatches: 3 },
   };
-  const render = (output: typeof baseOutput & { match?: typeof matched.match }) =>
-    (gutenbergGetText.format!(output)[0] as { text: string }).text;
+  const render = (
+    output: typeof baseOutput & { match?: typeof matched.match & { wholeWords?: boolean } },
+  ) => (gutenbergGetText.format!(output)[0] as { text: string }).text;
 
   it('renders match as a numbers-only line above the text fence', () => {
     const text = render({ ...matched, text: '**Match:** offset 1 | length 2 | 3 later' });
@@ -1156,6 +1289,23 @@ describe('gutenbergGetText — format()', () => {
     expect(text).not.toContain('next occurrence');
   });
 
+  it('repeats whole_words on the next-occurrence line and names it on the match line', () => {
+    const match = { ...matched.match, wholeWords: true };
+    const text = render({ ...matched, match });
+    expect(text).toContain('**Match:** offset 6,620 | length 79 | 3 later | Whole words: true');
+    expect(text).toContain(
+      'with id=84, the same find, whole_words=true, and offset=6699 for the next occurrence',
+    );
+    expect(text).toContain('offset=6658, and no find to read the next chunk');
+  });
+
+  it('renders the text update date, and says when there is none', () => {
+    expect(render(baseOutput)).toContain(' | Text last updated: 2026-02-10\n');
+    expect(render({ ...baseOutput, textUpdated: null })).toContain(
+      ' | Text last updated: Not available\n',
+    );
+  });
+
   it('renders no match line for an ordinary read', () => {
     expect(render(baseOutput)).not.toContain('Match');
   });
@@ -1177,9 +1327,9 @@ describe('gutenbergGetText — format()', () => {
     [
       output.provenance,
       `[84] ${output.title}`,
-      'Characters 0–37 of 448,000 | Length: 38 chars | 0 remaining | hasMore: false | Format: text/plain; charset=utf-8',
+      'Characters 0–37 of 448,000 | Length: 38 UTF-16 code units | 0 remaining | hasMore: false | Format: text/plain; charset=utf-8',
       '---',
-      'Requested limit: 20,000 | Applied limit: 20,000',
+      'Requested limit: 20,000 | Applied limit: 20,000 | Text last updated: 2026-02-10',
       output.text,
       '---',
       'End of book.',
