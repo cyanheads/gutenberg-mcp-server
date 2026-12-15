@@ -88,8 +88,25 @@ describe('normalizeSearchParams', () => {
     });
   });
 
-  it.each(['<', '<p', 'a\r\n\t', '\0 \n', '%_'])(
-    'bounds normalization CPU over a 64× span of %j',
+  it('drops words that fold to nothing from every word filter', () => {
+    const fields = ['query', 'author', 'contributor', 'contents', 'translator'] as const;
+    for (const field of fields) {
+      for (const raw of [
+        '\u{301} elephant',
+        '\u{b4} elephant',
+        'elephant\n\u{a8}\u{301}',
+        '\u{ff9e} elephant \u{20dd}',
+      ]) {
+        expect(normalizeSearchParams({ [field]: raw })[field]).toBe('elephant');
+      }
+      expect(normalizeSearchParams({ [field]: '\u{b4}l\u{e9}phant % !!!' })[field]).toBe(
+        '\u{b4}l\u{e9}phant % !!!',
+      );
+    }
+  });
+
+  it.each(['<', '<p', 'a\r\n\t', '\0 \n', '%_', '\u{301}\u{323}', '\u{b4}elephant\n'])(
+    'bounds normalization CPU over a 64× span, shape %#',
     (prefix) => {
       const measure = (size: number) => {
         const query = prefix.repeat(Math.ceil(size / prefix.length)).slice(0, size);

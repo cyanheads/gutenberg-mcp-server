@@ -44,6 +44,7 @@ import {
   type RawBook,
   type RawBooksPage,
   type RawPerson,
+  rawBooksPageSchema,
   type SearchParams,
 } from './types.js';
 
@@ -74,12 +75,13 @@ function isInvalidPageResponse(data: unknown): boolean {
   }
 }
 
-/** A parsed Gutendex search page, or null for JSON of any other shape. */
-function parseSearchPage(text: string): RawBooksPage | null {
-  const page: unknown = JSON.parse(text);
-  if (typeof page !== 'object' || page === null) return null;
-  const { count, results } = page as Partial<Record<keyof RawBooksPage, unknown>>;
-  return typeof count === 'number' && Array.isArray(results) ? (page as RawBooksPage) : null;
+/**
+ * Whether a native page holds every row its count implies. A page with more rows than
+ * the native size comes from a self-hosted catalog with larger pages, and counts as whole.
+ */
+function isWholePage({ count, results }: RawBooksPage, pageNumber: number): boolean {
+  const rowsBefore = (pageNumber - 1) * MAX_DISCOVERY_LIMIT;
+  return results.length >= Math.min(MAX_DISCOVERY_LIMIT, count - rowsBefore);
 }
 
 /**
@@ -245,6 +247,53 @@ function normalizeBook(raw: RawBook): Book {
   };
 }
 
+/** What a settled request resolved to; rethrows what it rejected with. */
+function settledValue<T>(result: PromiseSettledResult<T>): T {
+  if (result.status === 'rejected') throw result.reason;
+  return result.value;
+}
+
+/**
+ * Read the rows of one caller page out of `first`, its native page, and the next native
+ * page when the caller page crosses into it. Returns undefined when the two disagree,
+ * because their rows then come from different states of the catalog: the counts differ,
+ * or the next page is out of range or holds fewer rows than the caller page needs.
+ */
+async function readWindow(
+  params: SearchParams,
+  ctx: Context,
+  first: RawBooksPage,
+  loadNext: () => Promise<RawBooksPage>,
+): Promise<{ count: number; records: RawBook[] } | undefined> {
+  const { appliedLimit, offset } = discoveryWindow(params);
+  const { count } = first;
+  if (offset > 0 && offset >= count) {
+    throw notFound('The requested page is beyond the available result range.', {
+      reason: 'page_out_of_range',
+    });
+  }
+  const start = offset % MAX_DISCOVERY_LIMIT;
+  const expected = Math.min(appliedLimit, count - offset);
+  const fromFirst = Math.min(expected, MAX_DISCOVERY_LIMIT - start);
+  const records = first.results.slice(start, start + fromFirst);
+  if (records.length < fromFirst) {
+    throw serviceUnavailable('The Project Gutenberg catalog returned an incomplete page.', {
+      reason: CATALOG_UNAVAILABLE,
+      ...ctx.recoveryFor(CATALOG_UNAVAILABLE),
+    });
+  }
+  const needed = expected - fromFirst;
+  if (needed === 0) return { count, records };
+
+  const next = await loadNext().catch((error: unknown) => {
+    const outOfRange = error instanceof McpError && error.data?.reason === 'page_out_of_range';
+    if (outOfRange && !ctx.signal.aborted) return null;
+    throw error;
+  });
+  if (next?.count !== count || next.results.length < needed) return undefined;
+  return { count, records: [...records, ...next.results.slice(0, needed)] };
+}
+
 export class GutendexService {
   private readonly baseUrl: string;
   /** Content mirror root, without a trailing slash; per-book RDF records live under it. */
@@ -286,16 +335,21 @@ export class GutendexService {
     return url.toString();
   }
 
-  /** Fetch and parse a raw Gutendex page, with cache. */
+  /**
+   * Fetch and validate one native Gutendex page, with cache. A short page is returned
+   * uncached, and a refetch replaces the cached page instead of reading it.
+   */
   private async fetchPage(
     params: SearchParams,
     ctx: Context,
     deadlineAtMs: number,
+    refetch: boolean,
   ): Promise<RawBooksPage> {
     const url = this.buildSearchUrl(params);
-    const cacheKey = urlCacheKey('gutendex/page/', url);
+    /** v2 entries are whole, validated pages; earlier entries were stored unchecked. */
+    const cacheKey = urlCacheKey('gutendex/page/v2/', url);
 
-    const cached = await ctx.state.get<RawBooksPage>(cacheKey);
+    const cached = refetch ? null : await ctx.state.get<RawBooksPage>(cacheKey);
     ctx.signal.throwIfAborted();
     if (cached) {
       /**
@@ -315,7 +369,7 @@ export class GutendexService {
         operation: 'GutendexService.fetchPage',
         subject: 'the search request',
         unavailableMessage: 'The Project Gutenberg catalog did not respond.',
-        parse: parseSearchPage,
+        parse: (text) => rawBooksPageSchema.parse(JSON.parse(text)),
         /**
          * Gutendex returns 404 + {"detail":"Invalid page."} when the requested page is
          * past the last page for a query; only that shape is a page out of range.
@@ -331,7 +385,8 @@ export class GutendexService {
       deadlineAtMs - Date.now(),
     );
 
-    await bestEffortCache(ctx, cacheKey, page, CATALOG_TTL_SECONDS);
+    if (isWholePage(page, params.page ?? 1))
+      await bestEffortCache(ctx, cacheKey, page, CATALOG_TTL_SECONDS);
     return page;
   }
 
@@ -392,55 +447,36 @@ export class GutendexService {
       });
     }
     const nativePage = Math.floor(offset / MAX_DISCOVERY_LIMIT) + 1;
-    const start = offset % MAX_DISCOVERY_LIMIT;
     const deadlineAtMs = Date.now() + CATALOG_BUDGET_MS;
-    const page = await this.fetchPage({ ...params, page: nativePage }, ctx, deadlineAtMs);
-    if (pageNumber > 1 && offset >= page.count) {
-      throw notFound('The requested page is beyond the available result range.', {
-        reason: 'page_out_of_range',
-      });
+    const fetchNative = (page: number, refetch = false) =>
+      this.fetchPage({ ...params, page }, ctx, deadlineAtMs, refetch);
+    let live = await readWindow(params, ctx, await fetchNative(nativePage), () =>
+      fetchNative(nativePage + 1),
+    );
+    if (live === undefined) {
+      /**
+       * A page cached before a catalog update disagrees with one fetched after it until it
+       * expires, so both are asked for again, together: one more round trip can fit the
+       * allowance where two would not. Waiting for both leaves no request running behind
+       * a failure.
+       */
+      const [first, next] = await Promise.allSettled([
+        fetchNative(nativePage, true),
+        fetchNative(nativePage + 1, true),
+      ]);
+      live = await readWindow(params, ctx, settledValue(first), async () => settledValue(next));
     }
-
-    const expected = Math.min(appliedLimit, page.count - offset);
-    const fromFirst = Math.min(expected, MAX_DISCOVERY_LIMIT - start);
-    const records = page.results.slice(start, start + fromFirst);
-    if (records.length < fromFirst) {
-      throw serviceUnavailable('The Project Gutenberg catalog returned an incomplete page.', {
+    if (live === undefined) {
+      throw serviceUnavailable('The Project Gutenberg catalog changed between pages.', {
         reason: CATALOG_UNAVAILABLE,
         ...ctx.recoveryFor(CATALOG_UNAVAILABLE),
       });
     }
-    const needed = expected - fromFirst;
-    if (needed > 0) {
-      const changed = () =>
-        serviceUnavailable('The Project Gutenberg catalog changed between pages.', {
-          reason: CATALOG_UNAVAILABLE,
-          ...ctx.recoveryFor(CATALOG_UNAVAILABLE),
-        });
-      const next = await this.fetchPage(
-        { ...params, page: nativePage + 1 },
-        ctx,
-        deadlineAtMs,
-      ).catch((error: unknown) => {
-        if (
-          !ctx.signal.aborted &&
-          error instanceof McpError &&
-          error.data?.reason === 'page_out_of_range'
-        ) {
-          throw changed();
-        }
-        throw error;
-      });
-      if (next.count !== page.count || next.results.length < needed) {
-        throw changed();
-      }
-      records.push(...next.results.slice(0, needed));
-    }
     ctx.signal.throwIfAborted();
     return {
-      books: records.map(normalizeBook),
-      totalCount: page.count,
-      hasMore: offset + appliedLimit < page.count,
+      books: live.records.map(normalizeBook),
+      totalCount: live.count,
+      hasMore: offset + appliedLimit < live.count,
       page: pageNumber,
       source: 'live',
       catalogAsOf: null,

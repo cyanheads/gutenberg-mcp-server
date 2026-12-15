@@ -184,7 +184,55 @@ describe('complete mirror discovery', () => {
     expect(contentText(beyond)).toContain('Page 5 is beyond');
   });
 
-  it('reports a changed catalog when the second native page of a valid window disappears', async () => {
+  it('answers from one fresh pair when the two native pages of a window disagree', async () => {
+    vi.spyOn(mirror, 'ready').mockResolvedValue(false);
+    const pages: (string | null)[] = [];
+    http.route({
+      match: /^https:\/\/catalog\.test\/books\//,
+      respond: (request) => {
+        const page = new URL(request.url).searchParams.get('page');
+        pages.push(page);
+        /** The catalog gains a book at the top after the first request. */
+        const records = [...(pages.length > 1 ? [900] : []), ...Array(64).keys()].map((id) => ({
+          ...liveRecord,
+          id: id + 1,
+        }));
+        const start = page === null ? 0 : 32;
+        return Response.json({ count: records.length, results: records.slice(start, start + 32) });
+      },
+    });
+    const result = await runToolContract(gutenbergSearchBooks, { page: 2, limit: 20 });
+    expect(result.isError).toBeFalsy();
+    expect(bookIds(result)).toEqual(Array.from({ length: 20 }, (_, index) => index + 20));
+    expect(result.structuredContent).toMatchObject({ totalCount: 65, catalogSource: 'live' });
+    expect(contentText(result)).toContain('**65 books found** (page 2, more available)');
+    expect(pages).toEqual([null, '2', null, '2']);
+  });
+
+  it('reports a cancelled refetch as a cancellation on both surfaces', async () => {
+    vi.spyOn(mirror, 'ready').mockResolvedValue(false);
+    const controller = new AbortController();
+    http.route({
+      match: /^https:\/\/catalog\.test\/books\//,
+      respond: (request) => {
+        const second = new URL(request.url).searchParams.has('page');
+        if (second && http.calls.length > 2) controller.abort('client gave up');
+        return Response.json({
+          count: second ? 65 : 64,
+          results: Array.from({ length: 32 }, (_, i) => ({ ...liveRecord, id: i + 1 })),
+        });
+      },
+    });
+    const result = await runToolContract(
+      gutenbergSearchBooks,
+      { page: 2, limit: 20 },
+      { context: { signal: controller.signal } },
+    );
+    expect(result.structuredContent).toMatchObject({ error: { code: -32011 } });
+    expect(JSON.stringify(result)).not.toContain('catalog_unavailable');
+  });
+
+  it('reports a changed catalog when the second native page is still missing after a refetch', async () => {
     vi.spyOn(mirror, 'ready').mockResolvedValue(false);
     http.route({
       match: /^https:\/\/catalog\.test\/books\//,
@@ -203,7 +251,7 @@ describe('complete mirror discovery', () => {
       error: { data: { reason: 'catalog_unavailable', retryable: true } },
     });
     expect(contentText(result)).toContain('catalog_unavailable');
-    expect(http.calls).toHaveLength(2);
+    expect(http.calls).toHaveLength(4);
   });
 
   it('never returns a partial live window when the second request exhausts the shared budget', async () => {
@@ -527,16 +575,116 @@ describe('complete mirror discovery', () => {
         expect(contentText(result)).toContain(marked);
       }
     }
-    for (const field of ['query', 'translator', 'topic'] as const) {
-      const empty = await runToolContract(gutenbergSearchBooks, { [field]: '\u0301', ids: [70] });
-      expect(bookIds(empty)).toEqual([70]);
-      expect(empty.structuredContent).toMatchObject({ effectiveCriteria: { ids: [70] } });
-      expect(JSON.stringify(empty.structuredContent)).not.toContain(`"${field}":`);
-    }
     expect((await mirror.searchBooks({ query: '\u0301 elephant' })).total).toBe(69);
     expect((await mirror.searchBooks({ topic: '\u0301 \u0301', ids: [70] })).total).toBe(1);
     expect((await mirror.searchBooks({ query: 'elephant', page: 5 })).books).toEqual([]);
   });
+
+  it.each(['ready', 'cold'])(
+    'refuses a text filter that folds to nothing before reading a %s mirror or the live catalog',
+    async (state) => {
+      const ready = vi.spyOn(mirror, 'ready').mockResolvedValue(state === 'ready');
+      const searchFields = [
+        'query',
+        'author',
+        'contributor',
+        'contents',
+        'topic',
+        'translator',
+      ] as const;
+      const calls = [
+        ...searchFields.map((field) => [gutenbergSearchBooks, field] as const),
+        [gutenbergBrowsePopular, 'topic'] as const,
+      ];
+      for (const [tool, field] of calls) {
+        const hint = tool.errors?.find((entry) => entry.reason === 'unsearchable_filter')?.recovery;
+        expect(hint).toEqual(expect.any(String));
+        for (const value of ['\u{301}', '\u{b4}', '\u{a8}']) {
+          const result = await runToolContract(tool, { [field]: value, limit: 1 });
+          expect(result.isError).toBe(true);
+          expect(result.structuredContent).toMatchObject({
+            error: {
+              code: -32007,
+              message: expect.stringContaining(field),
+              data: { reason: 'unsearchable_filter', filter: field, recovery: { hint } },
+            },
+          });
+          const { text } = readBack(contentText(result));
+          expect(text).toContain(`Recovery: ${hint}`);
+          expect(text).toContain('(reason unsearchable_filter)');
+          expect(contentText(result)).not.toContain('criteria');
+        }
+      }
+      expect(ready).not.toHaveBeenCalled();
+      expect(http.calls).toHaveLength(0);
+    },
+  );
+
+  it('matches and echoes only the searchable words of a text filter on the mirror', async () => {
+    const elephant = person('Elephant, Ella', null, null);
+    await seed([
+      fixture(71, {
+        title: 'Elephant',
+        authors: [elephant],
+        translators: [elephant],
+        contributors: [{ ...elephant, role: 'Illustrator' }],
+        contents: 'The elephant walks',
+      }),
+      fixture(72, { title: 'Other', authors: [], contributors: [], contents: 'Nothing' }),
+    ]);
+    for (const field of ['query', 'author', 'contributor', 'contents', 'translator'] as const) {
+      const plain = await runToolContract(gutenbergSearchBooks, {
+        [field]: 'elephant',
+        ids: [71, 72],
+      });
+      expect(bookIds(plain)).toEqual([71]);
+      for (const value of ['\u{301} elephant', '\u{b4} elephant']) {
+        const result = await runToolContract(gutenbergSearchBooks, {
+          [field]: value,
+          ids: [71, 72],
+        });
+        expect(result.structuredContent).toEqual(plain.structuredContent);
+      }
+    }
+  });
+
+  it('sends only searchable words to the live catalog and counts only those', async () => {
+    vi.spyOn(mirror, 'ready').mockResolvedValue(false);
+    answerLive([liveRecord]);
+    const result = await runToolContract(gutenbergSearchBooks, {
+      query: '\u{b4} a tale \u{301} of two \u{a8}',
+    });
+    expect(result.structuredContent).toMatchObject({
+      effectiveCriteria: { query: 'a tale of two' },
+    });
+    expect(new URL(http.calls[0]!.request.url).searchParams.get('search')).toBe('a tale of two');
+  });
+
+  it.each(['%', '_', '!!!', '\u{200b}', '\u{c9}l\u{e9}phant'])(
+    'keeps %j literal, never an unsearchable filter',
+    async (query) => {
+      const result = await runToolContract(gutenbergSearchBooks, { query });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        totalCount: query === '!!!' || query === '\u{200b}' ? 0 : 69,
+        effectiveCriteria: { query },
+      });
+    },
+  );
+
+  it('lets an empty ID selection win over a filter that folds to nothing', async () => {
+    const result = await runToolContract(gutenbergSearchBooks, {
+      ids: [],
+      query: '\u{301}',
+      author: '\u{b4}',
+      topic: '\u{a8}',
+      translator: '\u{301}',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({ books: [], totalCount: 0 });
+    expect(http.calls).toHaveLength(0);
+  });
+
   it('executes browse continuation through later search pages without losing filters or books', async () => {
     for (const limit of [20, 32, 100]) {
       const browse = await runToolContract(gutenbergBrowsePopular, {
@@ -621,6 +769,15 @@ describe('complete mirror discovery', () => {
     expect((await mirror.searchBooks({ topic: 'alpha beta', ids: [71] })).total).toBe(0);
     expect((await mirror.searchBooks({ topic: 'gamma delta', ids: [71] })).total).toBe(0);
   });
+  it.each(['´ alpha', 'alpha ´', '´ gamma'])(
+    'matches a heading for topic %j, whose lone accent folds to spaces',
+    async (topic) => {
+      await seed([fixture(71, { subjects: ['Alpha'], bookshelves: ['Gamma'] })]);
+      const result = await runToolContract(gutenbergSearchBooks, { topic, ids: [71] });
+      expect(bookIds(result)).toEqual([71]);
+    },
+  );
+
   it('matches Greek sigma variants at word boundaries in each searchable field', async () => {
     await mirror.mirror.store.applyBatch(
       [
@@ -930,6 +1087,72 @@ describe('author-year bounds', () => {
       expect(result.total).toBe(total);
     },
   );
+
+  it.each(['ready', 'cold'])(
+    'refuses a reversed range before reading a %s mirror or the live catalog',
+    async (state) => {
+      const ready = vi.spyOn(mirror, 'ready').mockResolvedValue(state === 'ready');
+      const hint = gutenbergSearchBooks.errors?.find(
+        (entry) => entry.reason === 'reversed_year_range',
+      )?.recovery;
+      expect(hint).toContain('negative numbers');
+      for (const [author_year_start, author_year_end] of [
+        [1840, 1810],
+        [500, 400],
+        [-400, -500],
+        [0, -1],
+        [1, 0],
+      ] as const) {
+        const result = await runToolContract(gutenbergSearchBooks, {
+          ids: [1430],
+          author_year_start,
+          author_year_end,
+        });
+        const message = `author_year_start (${author_year_start}) is later than author_year_end (${author_year_end}).`;
+        expect(result.structuredContent).toEqual({
+          error: {
+            code: -32007,
+            message,
+            data: { reason: 'reversed_year_range', recovery: { hint } },
+          },
+        });
+        expect(readBack(contentText(result)).text).toBe(
+          `Error: ${message}\n\nRecovery: ${hint}\n\n(reason reversed_year_range)`,
+        );
+      }
+      expect(ready).not.toHaveBeenCalled();
+      expect(http.calls).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    [{ author_year_start: 1900, author_year_end: 1900 }, [1430]],
+    [{ author_year_start: 0, author_year_end: 0 }, []],
+    [{ author_year_start: -700, author_year_end: -600 }, [305, 13725]],
+    [{ author_year_start: -500, author_year_end: -400 }, []],
+    [{ author_year_start: -700, author_year_end: 1 }, [305, 13725]],
+    [{ author_year_start: 1914 }, [1430]],
+    [{ author_year_end: -750 }, [305, 13725]],
+  ])('keeps answering the ordered or single bound %j', async (bounds, expected) => {
+    const result = await runToolContract(gutenbergSearchBooks, {
+      ...bounds,
+      ids: scope,
+      sort: 'ascending',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(bookIds(result)).toEqual(expected);
+    expect(result.structuredContent).toMatchObject({ effectiveCriteria: bounds });
+  });
+
+  it('lets an empty ID selection win over a reversed range', async () => {
+    const result = await runToolContract(gutenbergSearchBooks, {
+      ids: [],
+      author_year_start: 1840,
+      author_year_end: 1810,
+    });
+    expect(result.isError).toBeFalsy();
+    expect(noticeOf(result)).toBe(EMPTY_SELECTION);
+  });
 
   it('counts and pages only same-author matches', async () => {
     await seed([

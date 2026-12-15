@@ -7,6 +7,7 @@
  * @module tests/services/gutendex/gutendex-service.test
  */
 
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
@@ -25,6 +26,7 @@ import { GutenbergTextService } from '@/services/gutenberg-text/gutenberg-text-s
 import { GutendexService } from '@/services/gutendex/gutendex-service.js';
 import type { RawBook } from '@/services/gutendex/types.js';
 import { hasPlainText } from '@/services/gutendex/types.js';
+import { stallingResponder } from '../../helpers/stalling-responder.js';
 
 /** Build a minimal RawBook, overriding only the fields a case cares about. */
 function makeRawBook(overrides: Partial<RawBook>): RawBook {
@@ -118,17 +120,6 @@ function makeService(): GutendexService {
     gutendexBaseUrl: CATALOG_BASE,
     gutenbergTextBaseUrl: MIRROR_HOST,
     mirrorPath: ':memory:',
-  });
-}
-
-/** An upstream that accepts the request and never answers until aborted. */
-function stallingResponder(request: Request): Promise<Response> {
-  return new Promise((_resolve, reject) => {
-    if (request.signal.aborted) {
-      reject(request.signal.reason);
-      return;
-    }
-    request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true });
   });
 }
 
@@ -839,6 +830,13 @@ describe('GutendexService — catalog failure classification', () => {
     ],
     ['search', 'JSON that is not a page', '{"detail":"dcterms"}'],
     ['search', 'a JSON null', 'null'],
+    ['search', 'a negative count', '{"count":-1,"results":[]}'],
+    ['search', 'a fractional count', '{"count":1.5,"results":[]}'],
+    [
+      'search',
+      'a row missing most of its fields',
+      '{"count":1,"results":[{"id":84,"title":"Frankenstein"}]}',
+    ],
   ] as const)(
     'reports a %s 200 carrying %s as catalog_unavailable, with no upstream text',
     async (lookup, _shape, body) => {
@@ -876,6 +874,457 @@ describe('GutendexService — catalog failure classification', () => {
       expect(causeChain(err).some(isParserError)).toBe(true);
     },
   );
+});
+
+// ── Live page validation and what reaches the page cache (#77) ───────────────
+
+/** A row holding every field Gutendex publishes. */
+const completeRow = {
+  ...rawBook,
+  summaries: ['A comedy of manners.'],
+  editors: [{ name: 'Chapman, R. W.', birth_year: 1881, death_year: 1960 }],
+  translators: [{ name: 'Leconte, Valentine', birth_year: null, death_year: null }],
+  subjects: ['England -- Fiction'],
+  bookshelves: ['Best Books Ever Listings'],
+};
+
+/** `total` complete rows with consecutive IDs from `first`. */
+const rowsFrom = (first: number, total: number) =>
+  Array.from({ length: total }, (_, index) => ({ ...completeRow, id: first + index }));
+
+/** The complete row without one field, as a body that dropped it would carry. */
+function rowWithout(field: keyof typeof completeRow) {
+  return Object.fromEntries(Object.entries(completeRow).filter(([key]) => key !== field));
+}
+
+describe('GutendexService — live page validation', () => {
+  let http: FetchMockHarness;
+
+  beforeEach(() => {
+    http = createFetchMock();
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+    vi.useRealTimers();
+  });
+
+  it.each<[string, unknown]>([
+    ...(
+      [
+        'id',
+        'title',
+        'authors',
+        'translators',
+        'subjects',
+        'bookshelves',
+        'languages',
+        'copyright',
+        'media_type',
+        'formats',
+        'download_count',
+      ] as const
+    ).map((field): [string, unknown] => [`no ${field}`, rowWithout(field)]),
+    ['a null download_count', { ...completeRow, download_count: null }],
+    ['a null media_type', { ...completeRow, media_type: null }],
+    ['an author with no name', { ...completeRow, authors: [{ birth_year: 1, death_year: 2 }] }],
+    ['a translator that is not a person', { ...completeRow, translators: ['Leconte'] }],
+    ['an editor with a text year', { ...completeRow, editors: [{ name: 'X', birth_year: 'c.' }] }],
+    ['a subject that is not text', { ...completeRow, subjects: [null] }],
+    ['a format with no URL', { ...completeRow, formats: { 'text/html': null } }],
+    ['a null row', null],
+  ])('fails the whole page for one row with %s, past the rows a call needs', async (_why, bad) => {
+    vi.useFakeTimers();
+    http.route({
+      match: ANY_CATALOG_URL,
+      respond: () => Response.json({ count: 2, results: [completeRow, bad] }),
+    });
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    const pending = makeService()
+      .searchBooks({ query: 'broken', limit: 1 }, ctx)
+      .catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(16_000);
+
+    expect(await pending).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: {
+        reason: 'catalog_unavailable',
+        recovery: { hint: declaredRecovery('search', 'catalog_unavailable') },
+      },
+    });
+    expect(http.calls).toHaveLength(4);
+  });
+
+  it.each([
+    ['a null copyright', { copyright: null }, { copyright: null }],
+    [
+      'null years',
+      { authors: [{ name: 'Anonymous', birth_year: null, death_year: null }] },
+      { authors: [expect.objectContaining({ birth_year: null, death_year: null })] },
+    ],
+    ['no editors', { editors: undefined }, { editors: [] }],
+    ['empty editors', { editors: [] }, { editors: [] }],
+    ['null editors', { editors: null }, { editors: [] }],
+    ['no summaries', { summaries: undefined }, { summaries: [], summary: null }],
+    ['empty summaries', { summaries: [] }, { summaries: [], summary: null }],
+    ['null summaries', { summaries: null }, { summaries: [], summary: null }],
+    ['a null title', { title: null }, { title: '' }],
+    ['an unknown field', { reading_level: 7 }, { id: 1342 }],
+  ])('answers a row with %s, live and cached', async (_why, override, expected) => {
+    http.route({
+      match: ANY_CATALOG_URL,
+      respond: () =>
+        Response.json({ count: 1, generated: 'now', results: [{ ...completeRow, ...override }] }),
+    });
+    const service = makeService();
+    const ctx = createMockContext();
+    for (let call = 0; call < 2; call++) {
+      expect((await service.searchBooks({ ids: [1342] }, ctx)).books).toEqual([
+        expect.objectContaining(expected),
+      ]);
+    }
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('asks again after an unreadable page instead of replaying it', async () => {
+    vi.useFakeTimers();
+    let results: unknown[] = [{ id: 84, title: 'Frankenstein' }];
+    http.route({ match: ANY_CATALOG_URL, respond: () => Response.json({ count: 1, results }) });
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+    for (const requests of [4, 8]) {
+      const pending = service
+        .searchBooks({ query: 'broken' }, ctx)
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(await pending).toMatchObject({ data: { reason: 'catalog_unavailable' } });
+      expect(http.calls).toHaveLength(requests);
+    }
+
+    results = [completeRow];
+    expect((await service.searchBooks({ query: 'broken' }, ctx)).books[0]?.id).toBe(1342);
+    expect(http.calls).toHaveLength(9);
+  });
+
+  it('never caches a page shorter than its count, and answers the rows it does hold', async () => {
+    let held = 10;
+    http.route({
+      match: ANY_CATALOG_URL,
+      respond: () => Response.json({ count: 40, results: rowsFrom(1, held) }),
+    });
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    await expect(service.searchBooks({ query: 'short' }, ctx)).rejects.toMatchObject({
+      message: 'The Project Gutenberg catalog returned an incomplete page.',
+      data: { reason: 'catalog_unavailable' },
+    });
+    expect(http.calls).toHaveLength(1);
+    await expect(service.searchBooks({ query: 'short', limit: 10 }, ctx)).resolves.toMatchObject({
+      totalCount: 40,
+      hasMore: true,
+    });
+    await expect(service.searchBooks({ query: 'short', limit: 11 }, ctx)).rejects.toMatchObject({
+      data: { reason: 'catalog_unavailable' },
+    });
+    expect(http.calls).toHaveLength(3);
+
+    held = 32;
+    for (let call = 0; call < 2; call++) {
+      expect((await service.searchBooks({ query: 'short' }, ctx)).books).toHaveLength(20);
+    }
+    expect(http.calls).toHaveLength(4);
+  });
+
+  it.each([
+    ['an empty result set', 1, 0, 0],
+    ['a full page', 1, 33, 32],
+    ['a genuine last page', 2, 40, 8],
+    ['a page larger than the native size', 1, 40, 40],
+  ])('caches %s', async (_shape, page, count, held) => {
+    http.route({
+      match: ANY_CATALOG_URL,
+      respond: () => Response.json({ count, results: rowsFrom(1, held) }),
+    });
+    const service = makeService();
+    const ctx = createMockContext();
+    for (let call = 0; call < 2; call++) {
+      const result = await service.searchBooks({ page, limit: 32 }, ctx);
+      expect(result).toMatchObject({ totalCount: count });
+      expect(result.books).toHaveLength(Math.min(held, 32));
+    }
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it.each([
+    ['a first page one row short', 1, 40, 31],
+    ['a last page one row short', 2, 40, 7],
+  ])('does not cache %s', async (_shape, page, count, held) => {
+    http.route({
+      match: ANY_CATALOG_URL,
+      respond: () => Response.json({ count, results: rowsFrom(1, held) }),
+    });
+    const service = makeService();
+    const ctx = createMockContext();
+    const native = { page: (page - 1) * 32 + 1, limit: 1 };
+    for (let call = 0; call < 2; call++) {
+      expect((await service.searchBooks(native, ctx)).books).toHaveLength(1);
+    }
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('ignores pages cached before every page was validated', async () => {
+    http.route({
+      match: ANY_CATALOG_URL,
+      respond: () => Response.json({ count: 1, results: [completeRow] }),
+    });
+    const ctx = createMockContext();
+    const url = createHash('sha256').update(`${CATALOG_BASE}?ids=1342`).digest('hex');
+    await ctx.state.set(`gutendex/page/${url}`, {
+      count: 1,
+      results: [{ ...completeRow, title: 'Unvalidated page' }],
+    });
+    expect((await makeService().searchBooks({ ids: [1342] }, ctx)).books[0]?.title).toBe(
+      'Pride and Prejudice',
+    );
+    expect(http.calls).toHaveLength(1);
+  });
+});
+
+// ── A caller page spanning two native pages that disagree (#73) ──────────────
+
+describe('GutendexService — native page pairs', () => {
+  let http: FetchMockHarness;
+  /** Book IDs the catalog holds now, in result order; a test edits it between requests. */
+  let catalog: number[];
+  /** Answers a native page itself, or null for the catalog's own answer. */
+  let onRequest: (page: number, request: Request) => Response | Promise<Response> | null;
+
+  const ids = (first: number, total: number) =>
+    Array.from({ length: total }, (_, index) => first + index);
+  const pageOf32 = (page: number) => catalog.slice((page - 1) * 32, page * 32);
+  const answer = (page: number, held = pageOf32(page)) =>
+    page > 1 && held.length === 0
+      ? Response.json({ detail: 'Invalid page.' }, { status: 404 })
+      : Response.json({
+          count: catalog.length,
+          results: held.map((id) => ({ ...completeRow, id })),
+        });
+  /** The native pages requested so far, in order. */
+  const requested = () =>
+    http.calls.map(({ request }) => Number(new URL(request.url).searchParams.get('page') ?? 1));
+  /** A service and context that already hold native page 1 of the current catalog. */
+  async function withFirstPageCached() {
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+    await service.searchBooks({}, ctx);
+    expect(requested()).toEqual([1]);
+    return { service, ctx };
+  }
+
+  beforeEach(() => {
+    catalog = ids(1, 64);
+    onRequest = () => null;
+    http = createFetchMock();
+    http.install();
+    http.route({
+      match: ANY_CATALOG_URL,
+      respond: async (request) => {
+        const page = Number(new URL(request.url).searchParams.get('page') ?? 1);
+        return (await onRequest(page, request)) ?? answer(page);
+      },
+    });
+  });
+
+  afterEach(() => {
+    http.restore();
+    vi.useRealTimers();
+  });
+
+  it('answers from a fresh pair when the cached first page predates a catalog update', async () => {
+    const { service, ctx } = await withFirstPageCached();
+    catalog = [900, ...ids(1, 64)];
+
+    const result = await service.searchBooks({ page: 2 }, ctx);
+
+    expect(result.books.map(({ id }) => id)).toEqual(ids(20, 20));
+    expect(result).toMatchObject({ totalCount: 65, hasMore: true, page: 2, source: 'live' });
+    expect(requested()).toEqual([1, 2, 1, 2]);
+
+    const repeat = await service.searchBooks({ page: 2 }, ctx);
+    expect(repeat).toEqual(result);
+    expect((await service.searchBooks({}, ctx)).books[0]?.id).toBe(900);
+    expect(http.calls).toHaveLength(4);
+  });
+
+  it('makes no extra request for a pair that agrees, cached or not', async () => {
+    const { service, ctx } = await withFirstPageCached();
+    for (let call = 0; call < 2; call++) {
+      const result = await service.searchBooks({ page: 2 }, ctx);
+      expect(result.books.map(({ id }) => id)).toEqual(ids(21, 20));
+    }
+    expect(requested()).toEqual([1, 2]);
+  });
+
+  it('answers the shorter window when the second page is gone after the catalog shrank', async () => {
+    const { service, ctx } = await withFirstPageCached();
+    catalog = ids(1, 30);
+
+    const result = await service.searchBooks({ page: 2 }, ctx);
+
+    expect(result.books.map(({ id }) => id)).toEqual(ids(21, 10));
+    expect(result).toMatchObject({ totalCount: 30, hasMore: false });
+    expect(requested()).toEqual([1, 2, 1, 2]);
+  });
+
+  it('reports page_out_of_range when the fresh first page no longer reaches the window', async () => {
+    const { service, ctx } = await withFirstPageCached();
+    catalog = ids(1, 15);
+
+    await expect(service.searchBooks({ page: 2 }, ctx)).rejects.toMatchObject({
+      data: { reason: 'page_out_of_range' },
+    });
+    expect(requested()).toEqual([1, 2, 1, 2]);
+  });
+
+  it('refetches both when the second page is too short for the window at the same count', async () => {
+    const { service, ctx } = await withFirstPageCached();
+    let short = true;
+    onRequest = (page) => {
+      if (page !== 2 || !short) return null;
+      short = false;
+      return answer(2, pageOf32(2).slice(0, 7));
+    };
+
+    const result = await service.searchBooks({ page: 2 }, ctx);
+
+    expect(result.books.map(({ id }) => id)).toEqual(ids(21, 20));
+    expect(requested()).toEqual([1, 2, 1, 2]);
+  });
+
+  it('keeps a second page that is short only past the window', async () => {
+    const { service, ctx } = await withFirstPageCached();
+    onRequest = (page) => (page === 2 ? answer(2, pageOf32(2).slice(0, 8)) : null);
+
+    const result = await service.searchBooks({ page: 2 }, ctx);
+
+    expect(result.books.map(({ id }) => id)).toEqual(ids(21, 20));
+    expect(requested()).toEqual([1, 2]);
+  });
+
+  it('holds the fresh first page to the same completeness check', async () => {
+    const { service, ctx } = await withFirstPageCached();
+    catalog = ids(1, 65);
+    onRequest = (page) => (page === 1 ? answer(1, pageOf32(1).slice(0, 25)) : null);
+
+    await expect(service.searchBooks({ page: 2 }, ctx)).rejects.toMatchObject({
+      message: 'The Project Gutenberg catalog returned an incomplete page.',
+      data: { reason: 'catalog_unavailable' },
+    });
+    expect(requested()).toEqual([1, 2, 1, 2]);
+  });
+
+  it('fails after one refetch that still disagrees, and recovers on the next call', async () => {
+    const { service, ctx } = await withFirstPageCached();
+    let moving = true;
+    onRequest = (page) => {
+      if (!moving) return null;
+      catalog = ids(1, 64 + page);
+      return answer(page);
+    };
+
+    await expect(service.searchBooks({ page: 2 }, ctx)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      message: 'The Project Gutenberg catalog changed between pages.',
+      data: {
+        reason: 'catalog_unavailable',
+        recovery: { hint: declaredRecovery('search', 'catalog_unavailable') },
+      },
+    });
+    expect(requested()).toEqual([1, 2, 1, 2]);
+
+    moving = false;
+    const result = await service.searchBooks({ page: 2 }, ctx);
+    expect(result.books.map(({ id }) => id)).toEqual(ids(21, 20));
+    expect(requested()).toEqual([1, 2, 1, 2, 1, 2]);
+  });
+
+  it('reports a refusal of the refetch as the refusal', async () => {
+    const { service, ctx } = await withFirstPageCached();
+    catalog = ids(1, 65);
+    onRequest = () => (http.calls.length > 2 ? new Response('refused', { status: 403 }) : null);
+
+    await expect(service.searchBooks({ page: 2 }, ctx)).rejects.toMatchObject({
+      data: { reason: 'catalog_rejected' },
+    });
+    expect(requested()).toEqual([1, 2, 1, 2]);
+  });
+
+  it('passes a cancellation during the refetch through as cancellation', async () => {
+    const controller = new AbortController();
+    const service = makeService();
+    const ctx = createMockContext({
+      errors: gutenbergSearchBooks.errors,
+      signal: controller.signal,
+    });
+    await service.searchBooks({}, ctx);
+    catalog = ids(1, 65);
+    onRequest = (_page, request) => {
+      if (http.calls.length < 3) return null;
+      if (http.calls.length === 4) controller.abort('client gave up');
+      return stallingResponder(request);
+    };
+
+    const error = (await service
+      .searchBooks({ page: 2 }, ctx)
+      .catch((reason: unknown) => reason)) as McpError;
+
+    expect(error.code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(error.data).not.toHaveProperty('reason');
+    expect(requested()).toEqual([1, 2, 1, 2]);
+  });
+
+  it('refetches both pages together inside the one catalog allowance', async () => {
+    vi.useFakeTimers();
+    const { service, ctx } = await withFirstPageCached();
+    catalog = ids(1, 65);
+    onRequest = (page) => new Promise((resolve) => setTimeout(() => resolve(answer(page)), 7_000));
+
+    const pending = service.searchBooks({ page: 2 }, ctx).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(14_500);
+
+    expect(await pending).toMatchObject({ totalCount: 65, page: 2 });
+    expect(requested()).toEqual([1, 2, 1, 2]);
+  });
+
+  it('settles a stalled refetch at the deadline the first attempt started', async () => {
+    vi.useFakeTimers();
+    const { service, ctx } = await withFirstPageCached();
+    catalog = ids(1, 65);
+    onRequest = (page, request) =>
+      http.calls.length > 2
+        ? stallingResponder(request)
+        : new Promise((resolve) => setTimeout(() => resolve(answer(page)), 10_000));
+
+    let settled = false;
+    const pending = service
+      .searchBooks({ page: 2 }, ctx)
+      .catch((error: unknown) => error)
+      .finally(() => {
+        settled = true;
+      });
+    await vi.advanceTimersByTimeAsync(14_900);
+    expect(settled).toBe(false);
+    expect(requested()).toEqual([1, 2, 1, 2]);
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(await pending).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'catalog_unavailable' },
+    });
+  });
 });
 
 // ── Per-book RDF lookup and its cache (#59) ──────────────────────────────────

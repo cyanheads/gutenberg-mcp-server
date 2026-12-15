@@ -23,6 +23,7 @@ import {
   discoveryNotice,
   LANGUAGE_CODE_MESSAGE,
   mirrorSearchFilters,
+  unsearchableFilter,
 } from '../discovery-criteria.js';
 
 export const gutenbergSearchBooks = tool('gutenberg_search_books', {
@@ -66,14 +67,14 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
       .int()
       .optional()
       .describe(
-        'Include only books with an author who has a known birth or death year on or after this year (positive = CE, negative = BCE). With author_year_end, one author must meet both bounds.',
+        'Include only books with an author who has a known birth or death year on or after this year (positive = CE, negative = BCE). With author_year_end, this is the earlier year, or the same one, and one author must meet both bounds.',
       ),
     author_year_end: z
       .number()
       .int()
       .optional()
       .describe(
-        'Include only books with an author who has a known birth or death year on or before this year. With author_year_start, one author must meet both bounds. Example: author_year_start=1800 with author_year_end=1899 returns books with 19th-century authors.',
+        'Include only books with an author who has a known birth or death year on or before this year (positive = CE, negative = BCE). With author_year_start, this is the later year, or the same one, and one author must meet both bounds. Example: author_year_start=1800 with author_year_end=1899 returns books with 19th-century authors.',
       ),
     sort: z
       .enum(['popular', 'ascending', 'descending'])
@@ -184,6 +185,20 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
 
   errors: [
     {
+      reason: 'unsearchable_filter',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A query, author, contributor, contents, topic or translator value holds only accents or marks, which catalog matching ignores.',
+      recovery:
+        'Supply searchable text in the field named in the error, or omit that field to search without it.',
+    },
+    {
+      reason: 'reversed_year_range',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'author_year_start is later than author_year_end.',
+      recovery:
+        'Put the earlier year in author_year_start and the later year in author_year_end. Write BCE years as negative numbers, so 500 to 400 BCE is -500 to -400.',
+    },
+    {
       reason: 'filter_requires_mirror',
       code: JsonRpcErrorCode.ValidationError,
       when: 'An author, contributor, contents, media type or LCC filter was supplied while the local mirror could not answer.',
@@ -235,6 +250,22 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
 
   async handler(input, ctx) {
     ctx.signal.throwIfAborted();
+    const selectsNothing = input.ids?.length === 0;
+    const filter = selectsNothing ? undefined : unsearchableFilter(input);
+    if (filter) {
+      throw ctx.fail(
+        'unsearchable_filter',
+        `The ${filter} value holds no searchable text, only accents or marks that catalog matching ignores.`,
+        { filter },
+      );
+    }
+    const { author_year_start: start, author_year_end: end } = input;
+    if (!selectsNothing && start !== undefined && end !== undefined && start > end) {
+      throw ctx.fail(
+        'reversed_year_range',
+        `author_year_start (${start}) is later than author_year_end (${end}).`,
+      );
+    }
     const criteria = normalizeSearchParams(input);
     ctx.enrich({ effectiveCriteria: discoveryCriteria.parse(criteria) });
     ctx.log.info('Searching Gutenberg catalog', {
@@ -245,7 +276,7 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
       page: input.page,
     });
 
-    const result = await (input.ids?.length === 0
+    const result = await (selectsNothing
       ? Promise.resolve({
           books: [],
           totalCount: 0,

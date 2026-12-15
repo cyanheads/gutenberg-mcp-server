@@ -4,7 +4,11 @@
  */
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { getGutendexService } from '@/services/gutendex/gutendex-service.js';
-import { DEFAULT_DISCOVERY_LIMIT, type SearchParams } from '@/services/gutendex/types.js';
+import {
+  DEFAULT_DISCOVERY_LIMIT,
+  foldCatalogText,
+  type SearchParams,
+} from '@/services/gutendex/types.js';
 
 /** Actionable item-length error without changing the advertised language schema. */
 export const LANGUAGE_CODE_MESSAGE =
@@ -105,14 +109,14 @@ export const discoveryCriteria = z.object({
     .int()
     .optional()
     .describe(
-      'An author has a known birth or death year on or after this year (CE positive, BCE negative). With author_year_end, one author must meet both bounds.',
+      'An author has a known birth or death year on or after this year (CE positive, BCE negative). With author_year_end, this is the earlier year, or the same one, and one author must meet both bounds.',
     ),
   author_year_end: z
     .number()
     .int()
     .optional()
     .describe(
-      'An author has a known birth or death year on or before this year (CE positive, BCE negative). With author_year_start, one author must meet both bounds.',
+      'An author has a known birth or death year on or before this year (CE positive, BCE negative). With author_year_start, this is the later year, or the same one, and one author must meet both bounds.',
     ),
   sort: z
     .enum(['popular', 'ascending', 'descending'])
@@ -127,6 +131,30 @@ export const discoveryCriteria = z.object({
     .default(1)
     .describe('One-indexed page using the applied limit.'),
 });
+
+/** Text filters matched through the catalog fold. */
+const FOLDED_FILTERS = [
+  'query',
+  'author',
+  'contributor',
+  'contents',
+  'topic',
+  'translator',
+] as const satisfies readonly (keyof SearchParams)[];
+
+/**
+ * The first supplied text filter the catalog fold leaves nothing of, such as a lone accent.
+ * Normalization would unset or widen it, so the handlers refuse it. Blank and NUL-only
+ * values count as unset.
+ */
+export function unsearchableFilter(
+  input: SearchParams,
+): (typeof FOLDED_FILTERS)[number] | undefined {
+  return FOLDED_FILTERS.find((field) => {
+    const text = input[field]?.replaceAll('\0', '').trim();
+    return text && foldCatalogText(text).trim() === '';
+  });
+}
 
 /** Coverage guidance is included even if the observed result set is empty or truncated. */
 const PARTIAL_RDF_NOTICE =

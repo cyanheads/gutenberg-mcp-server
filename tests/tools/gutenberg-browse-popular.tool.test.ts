@@ -849,9 +849,9 @@ describe('gutenbergBrowsePopular — catalog_unavailable', () => {
   });
 });
 
-// ── A refused live catalog through the real service (#58) ────────────────────
+// ── Live catalog failures through the real service (#58, #77) ────────────────
 
-describe('gutenbergBrowsePopular — catalog_rejected', () => {
+describe('gutenbergBrowsePopular — live catalog failures', () => {
   let http: FetchMockHarness;
 
   beforeEach(async () => {
@@ -873,6 +873,34 @@ describe('gutenbergBrowsePopular — catalog_rejected', () => {
   afterEach(() => {
     http.restore();
     mockGutendexService.searchBooks.mockReset();
+    vi.useRealTimers();
+  });
+
+  it('fails a page holding an unreadable row as catalog_unavailable on both surfaces', async () => {
+    vi.useFakeTimers();
+    http.route({
+      match: /^https:\/\/catalog\.test\//,
+      respond: () => Response.json({ count: 1, results: [{ id: 84, title: 'Frankenstein' }] }),
+    });
+
+    const pending = runToolContract(gutenbergBrowsePopular, {});
+    await vi.advanceTimersByTimeAsync(16_000);
+    const result = await pending;
+
+    const hint = gutenbergBrowsePopular.errors?.find(
+      (error) => error.reason === 'catalog_unavailable',
+    )?.recovery;
+    expect(hint).toEqual(expect.any(String));
+    expect(result.structuredContent).toEqual({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        message: 'The Project Gutenberg catalog did not respond.',
+        data: { reason: 'catalog_unavailable', recovery: { hint }, retryable: true },
+      },
+    });
+    expect(readBack(contentText(result)).text).toBe(
+      `Error: The Project Gutenberg catalog did not respond.\n\nRecovery: ${hint}\n\n(reason catalog_unavailable · retryable)`,
+    );
   });
 
   it.each([

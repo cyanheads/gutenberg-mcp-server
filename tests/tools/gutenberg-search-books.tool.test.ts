@@ -1062,32 +1062,38 @@ describe('gutenbergSearchBooks — live catalog failures', () => {
     expect(http.calls).toHaveLength(1);
   });
 
-  it('fails a non-JSON 200 as catalog_unavailable with no upstream text on either surface', async () => {
-    vi.useFakeTimers();
-    http.route({
-      match: /^https:\/\/catalog\.test\//,
-      respond: () =>
-        new Response('not json at all', { headers: { 'content-type': 'application/json' } }),
-    });
+  it.each([
+    ['a non-JSON body', 'not json at all'],
+    ['a row missing its fields', '{"count":1,"results":[{"id":84,"title":"Frankenstein"}]}'],
+    ['a negative count', '{"count":-1,"results":[]}'],
+  ])(
+    'fails %s as catalog_unavailable with no upstream text on either surface',
+    async (_why, body) => {
+      vi.useFakeTimers();
+      http.route({
+        match: /^https:\/\/catalog\.test\//,
+        respond: () => new Response(body, { headers: { 'content-type': 'application/json' } }),
+      });
 
-    const pending = runToolContract(gutenbergSearchBooks, { query: 'frankenstein' });
-    await vi.advanceTimersByTimeAsync(16_000);
-    const result = await pending;
+      const pending = runToolContract(gutenbergSearchBooks, { query: 'frankenstein' });
+      await vi.advanceTimersByTimeAsync(16_000);
+      const result = await pending;
 
-    expect(result.structuredContent).toEqual({
-      error: {
-        code: JsonRpcErrorCode.ServiceUnavailable,
-        message: 'The Project Gutenberg catalog did not respond.',
-        data: {
-          reason: 'catalog_unavailable',
-          recovery: { hint: declared('catalog_unavailable') },
-          retryable: true,
+      expect(result.structuredContent).toEqual({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message: 'The Project Gutenberg catalog did not respond.',
+          data: {
+            reason: 'catalog_unavailable',
+            recovery: { hint: declared('catalog_unavailable') },
+            retryable: true,
+          },
         },
-      },
-    });
-    expect(JSON.stringify(result.content)).toContain('(reason catalog_unavailable · retryable)');
-    for (const leak of ['catalog.test', '://', 'not json', 'JSON', 'Unexpected']) {
-      expect(JSON.stringify(result)).not.toContain(leak);
-    }
-  });
+      });
+      expect(JSON.stringify(result.content)).toContain('(reason catalog_unavailable · retryable)');
+      for (const leak of ['catalog.test', '://', 'not json', 'JSON', 'Unexpected', 'expected']) {
+        expect(JSON.stringify(result)).not.toContain(leak);
+      }
+    },
+  );
 });

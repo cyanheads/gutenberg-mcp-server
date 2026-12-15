@@ -26,6 +26,7 @@ import {
   discoveryLimit,
   discoveryNotice,
   LANGUAGE_CODE_MESSAGE,
+  unsearchableFilter,
 } from '../discovery-criteria.js';
 
 const continuationArgs = discoveryCriteria.extend({ limit: discoveryLimit });
@@ -183,6 +184,12 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
 
   errors: [
     {
+      reason: 'unsearchable_filter',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The topic holds only accents or marks, which catalog matching ignores.',
+      recovery: 'Supply searchable topic text, or omit topic to browse without it.',
+    },
+    {
       reason: 'filter_requires_mirror',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A media type or LCC filter was supplied while the local mirror could not answer.',
@@ -193,7 +200,7 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
     {
       reason: 'catalog_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The Project Gutenberg catalog did not answer, or returned an unreadable page, within the time this server allows for one browse.',
+      when: 'The Project Gutenberg catalog did not answer, or returned an unreadable or incomplete page, within the time this server allows for one browse.',
       recovery:
         'The catalog is unreachable or too slow right now. Retry later; if it keeps failing, the catalog service itself is degraded and a narrower filter will not help.',
       retryable: true,
@@ -211,6 +218,14 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
 
   async handler(input, ctx) {
     ctx.signal.throwIfAborted();
+    const filter = unsearchableFilter(input);
+    if (filter) {
+      throw ctx.fail(
+        'unsearchable_filter',
+        `The ${filter} value holds no searchable text, only accents or marks that catalog matching ignores.`,
+        { filter },
+      );
+    }
     const criteria = normalizeSearchParams({
       languages: input.languages,
       topic: input.topic,

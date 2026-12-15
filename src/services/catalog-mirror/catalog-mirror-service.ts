@@ -289,7 +289,8 @@ export class CatalogMirrorService {
       predicates.push(
         '(EXISTS (SELECT 1 FROM json_each(subjects_folded) WHERE instr(value, ?) > 0) OR EXISTS (SELECT 1 FROM json_each(bookshelves_folded) WHERE instr(value, ?) > 0))',
       );
-      const topic = foldCatalogText(params.topic);
+      /** A lone accent beside a word folds to spaces, which no heading starts or ends with. */
+      const topic = foldCatalogText(params.topic).trim();
       values.push(topic, topic);
     }
     if (params.languages?.length) {

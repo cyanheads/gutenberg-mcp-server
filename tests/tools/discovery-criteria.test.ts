@@ -7,7 +7,96 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import { gutenbergBrowsePopular } from '@/mcp-server/tools/definitions/gutenberg-browse-popular.tool.js';
 import { gutenbergSearchBooks } from '@/mcp-server/tools/definitions/gutenberg-search-books.tool.js';
-import { discoveryFilters, discoveryNotice } from '@/mcp-server/tools/discovery-criteria.js';
+import {
+  discoveryCriteria,
+  discoveryFilters,
+  discoveryNotice,
+  unsearchableFilter,
+} from '@/mcp-server/tools/discovery-criteria.js';
+
+const FOLDED_FILTERS = [
+  'query',
+  'author',
+  'contributor',
+  'contents',
+  'topic',
+  'translator',
+] as const;
+
+describe('unsearchable filters', () => {
+  it.each([
+    ['a nonspacing mark', '\u{301}'],
+    ['a spacing combining mark', '\u{903}'],
+    ['an enclosing mark', '\u{20dd}'],
+    ['a supplementary-plane mark', '\u{1d165}'],
+    ['an acute accent', '\u{b4}'],
+    ['a diaeresis', '\u{a8}'],
+    ['a modifier letter', '\u{37a}'],
+    ['a halfwidth voicing mark', '\u{ff9e}'],
+    ['an overline', '\u{203e}'],
+    ['an Arabic presentation form', '\u{fe70}'],
+    ['several accents and spaces', ' \u{b4}\u{301} \u{a8}\n\u{323}'],
+    ['a mark between NULs', '\0\u{301}\0'],
+  ])('names any text filter holding only %s', (_class, value) => {
+    for (const field of FOLDED_FILTERS) {
+      expect(unsearchableFilter({ ids: [84], [field]: value })).toBe(field);
+    }
+  });
+
+  it.each([
+    '',
+    '   ',
+    '\n\t\u{a0}',
+    '\0',
+    '\0 \0',
+    '\u{e9}',
+    'e\u{301}',
+    '\u{301} elephant',
+    '\u{b4} elephant',
+    '%',
+    '_',
+    '!!!',
+    '\u{200b}',
+    '\u{5b54}\u{5b50}',
+  ])('accepts %j in any text filter', (value) => {
+    for (const field of FOLDED_FILTERS) {
+      expect(unsearchableFilter({ [field]: value })).toBeUndefined();
+    }
+  });
+
+  it('reports the first unsearchable filter beside searchable and unset ones', () => {
+    expect(
+      unsearchableFilter({
+        query: 'elephant',
+        author: ' ',
+        topic: '\u{301}',
+        translator: '\u{a8}',
+      }),
+    ).toBe('topic');
+    expect(unsearchableFilter({})).toBeUndefined();
+  });
+
+  it.each(['\u{301}\u{323}', '\u{b4}\n', '  \r\n'])(
+    'bounds the check over a 64× span, shape %#',
+    (unit) => {
+      const measure = (size: number) => {
+        const query = unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+        const start = process.threadCpuUsage();
+        for (let index = 0; index < 32; index++) unsearchableFilter({ query });
+        const elapsed = process.threadCpuUsage(start);
+        return elapsed.user + elapsed.system;
+      };
+      measure(5000);
+      for (let size = 10000; size <= 320000; size *= 2) {
+        const baseline = measure(5000);
+        const cpu = measure(size);
+        expect(cpu).toBeLessThan(2_000_000);
+        expect(cpu / Math.max(baseline, 1)).toBeLessThan(256);
+      }
+    },
+    0,
+  );
+});
 
 describe('shared discovery criteria', () => {
   it('preserves the advertised language item schema in all three copies', () => {
@@ -20,6 +109,19 @@ describe('shared discovery criteria', () => {
       const advertised = z.toJSONSchema(schema);
       expect(advertised).toMatchObject(expected);
       expect(advertised.items).toEqual(expected.items);
+    }
+  });
+
+  it.each([
+    ['author_year_start', 'earlier'],
+    ['author_year_end', 'later'],
+  ] as const)('says in both copies of %s that it is the %s year', (field, position) => {
+    for (const schema of [
+      discoveryCriteria.shape[field],
+      gutenbergSearchBooks.input.shape[field],
+    ]) {
+      expect(schema.description).toContain(`the ${position} year`);
+      expect(z.toJSONSchema(schema)).toMatchObject({ type: 'integer' });
     }
   });
 

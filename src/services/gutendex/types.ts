@@ -1,40 +1,56 @@
 /**
- * @fileoverview Domain types for the Gutendex catalog API and normalized book records.
+ * @fileoverview The Gutendex page schema, domain types for normalized book records, and
+ * the search-parameter normalization both catalog sources share.
  * @module services/gutendex/types
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
+
+const rawPersonSchema = z.object({
+  birth_year: z.number().nullable(),
+  death_year: z.number().nullable(),
+  name: z.string(),
+});
+
+const rawBookSchema = z.object({
+  authors: z.array(rawPersonSchema),
+  bookshelves: z.array(z.string()),
+  copyright: z.boolean().nullable(),
+  download_count: z.number(),
+  /** Gutendex versions from before October 2025 omit this field. */
+  editors: z.array(rawPersonSchema).nullish(),
+  formats: z.record(z.string(), z.string()),
+  id: z.number(),
+  languages: z.array(z.string()),
+  media_type: z.string(),
+  subjects: z.array(z.string()),
+  /** Gutendex versions from before January 2025 omit this field. */
+  summaries: z.array(z.string()).nullish(),
+  /** Nullable in Gutendex's model; the empty string matches a title-less RDF record. */
+  title: z
+    .string()
+    .nullable()
+    .transform((title) => title ?? ''),
+  translators: z.array(rawPersonSchema),
+});
+
+/**
+ * One native Gutendex page: the match count and every field the service reads. One
+ * unreadable row fails the page, because paging depends on row positions.
+ */
+export const rawBooksPageSchema = z.object({
+  count: z.number().int().nonnegative(),
+  results: z.array(rawBookSchema),
+});
+
 /** Raw person record from the Gutendex API (author, translator, editor). */
-export interface RawPerson {
-  birth_year: number | null;
-  death_year: number | null;
-  name: string;
-}
+export type RawPerson = z.infer<typeof rawPersonSchema>;
 
 /** Raw book record from the Gutendex API. */
-export interface RawBook {
-  authors: RawPerson[];
-  bookshelves: string[];
-  copyright: boolean | null;
-  download_count: number;
-  /** Absent on records Gutendex has no editor credit for; present as `[]` on most. */
-  editors?: RawPerson[];
-  formats: Record<string, string>;
-  id: number;
-  languages: string[];
-  media_type: string;
-  subjects: string[];
-  summaries?: string[];
-  title: string;
-  translators: RawPerson[];
-}
+export type RawBook = z.infer<typeof rawBookSchema>;
 
 /** Raw paginated list response from Gutendex. */
-export interface RawBooksPage {
-  count: number;
-  next: string | null;
-  previous: string | null;
-  results: RawBook[];
-}
+export type RawBooksPage = z.infer<typeof rawBooksPageSchema>;
 
 /** Normalized person (author / translator / editor). */
 export interface Person {
@@ -120,9 +136,13 @@ export function foldSearchText(value: string): string {
   return value.toLowerCase().replaceAll('ς', 'σ');
 }
 
-/** Catalog substring matching ignores accents and expands letters NFKD leaves intact. */
+/**
+ * Catalog substring matching ignores accents and expands letters NFKD leaves intact.
+ * The fold is linear in the text's length, which needs both mark removals.
+ */
 export function foldCatalogText(value: string): string {
   return foldSearchText(value)
+    .replaceAll(/\p{M}/gu, '')
     .normalize('NFKD')
     .replaceAll(/\p{M}/gu, '')
     .replaceAll('æ', 'ae')
@@ -178,13 +198,16 @@ export function normalizeTitle(value: string): string {
   return parts.join('');
 }
 
-/** Strip NULs and collapse whitespace between words; a value with no words is unset. */
+/**
+ * Strip NULs, collapse whitespace between words, and drop words the catalog fold leaves
+ * nothing of, such as a lone accent; a value with no words left is unset.
+ */
 function normalizeWords(value: string | undefined): string | undefined {
   return (
     value
       ?.replaceAll('\0', '')
       .split(/\s+/u)
-      .filter((word) => foldCatalogText(word) !== '')
+      .filter((word) => foldCatalogText(word).trim() !== '')
       .join(' ') || undefined
   );
 }
