@@ -30,11 +30,13 @@ import { stallingResponder } from '../../helpers/stalling-responder.js';
 /** Host the stubbed mirror answers on. No real request ever leaves the suite. */
 const MIRROR_HOST = 'https://mirror.test';
 const BOOK_ID = 1342;
+/** The one app setting the text service reads. */
+const appConfig = { storage: { providerType: 'in-memory' } } as AppConfig;
 /** The cache path resolveTextUrl derives from the id — what must not reach the client. */
 const RESOLVED_URL = `${MIRROR_HOST}/cache/epub/${BOOK_ID}/pg${BOOK_ID}.txt`;
 
 function makeService(): GutenbergTextService {
-  return new GutenbergTextService({} as AppConfig, createInMemoryStorage(), {
+  return new GutenbergTextService(appConfig, createInMemoryStorage(), {
     gutendexBaseUrl: 'https://catalog.test/books/',
     gutenbergTextBaseUrl: MIRROR_HOST,
     mirrorPath: ':memory:',
@@ -265,7 +267,7 @@ describe('GutenbergTextService — mirror ladder', () => {
       };
       const storage = createInMemoryStorage();
       initGutendexService({} as AppConfig, storage, config);
-      initGutenbergTextService({} as AppConfig, storage, config);
+      initGutenbergTextService(appConfig, storage, config);
       const body = (request: Request, value: string, delayMs: number) =>
         new Response(
           new ReadableStream({
@@ -389,7 +391,7 @@ describe('GutenbergTextService — mirror ladder', () => {
       };
       const storage = createInMemoryStorage();
       initGutendexService({} as AppConfig, storage, config);
-      initGutenbergTextService({} as AppConfig, storage, config);
+      initGutenbergTextService(appConfig, storage, config);
       http.route({ match: RESOLVED_RDF_URL, respond: () => new Response(bookRdf(book)) });
       http.route({
         match: RESOLVED_URL,
@@ -595,7 +597,7 @@ describe('GutenbergTextService — mirror ladder', () => {
       };
       const storage = createInMemoryStorage();
       initGutendexService({} as AppConfig, storage, config);
-      initGutenbergTextService({} as AppConfig, storage, config);
+      initGutenbergTextService(appConfig, storage, config);
       http.route({ match: RESOLVED_RDF_URL, respond: () => new Response(bookRdf(book)) });
       http.route({
         match: RESOLVED_URL,
@@ -701,7 +703,7 @@ describe('GutenbergTextService — mirror ladder', () => {
     const entry = await makeService().fetchAndCacheText(book, BOOK_ID, ctx);
     expect(entry.text).toBe('It is a truth universally acknowledged.');
     expect(warning.mock.calls).toEqual([
-      ['Cache write failed', { cacheKey: `gutenberg/text/v6/${BOOK_ID}` }],
+      ['Cache write failed', { cacheKey: `gutenberg/text/v7/${BOOK_ID}` }],
     ]);
   });
 });
@@ -1293,7 +1295,7 @@ describe('GutenbergTextService — ranged reads of the largest files', () => {
     };
     const storage = createInMemoryStorage();
     initGutendexService({} as AppConfig, storage, config);
-    initGutenbergTextService({} as AppConfig, storage, config);
+    initGutenbergTextService(appConfig, storage, config);
     http.route({ match: RESOLVED_RDF_URL, respond: () => new Response(bookRdf(book)) });
     standInMirror(http, new TextEncoder().encode(MIRROR_FILE), {
       headers: { 'content-length': String(52_026_421) },
@@ -2224,7 +2226,7 @@ describe('GutenbergTextService — whitespace-only lines on the HTML path', () =
     };
     const storage = createInMemoryStorage();
     initGutendexService({} as AppConfig, storage, config);
-    initGutenbergTextService({} as AppConfig, storage, config);
+    initGutenbergTextService(appConfig, storage, config);
     http.route({ match: RESOLVED_RDF_URL, respond: () => new Response(bookRdf(htmlOnlyBook)) });
     http.route({ match: RESOLVED_HTML_URL, respond: () => new Response(html) });
   }
@@ -2519,7 +2521,7 @@ describe('GutenbergTextService — equations on the HTML path', () => {
       'Probably only</p>',
     ].join('\n');
     expect(await storedHtml(html)).toBe(
-      `the series of\nwhole numbers,\n${String.raw` 1,\ 2,\ 3,\ 4,\ \dots\ \text{etc.} `}\n[Pg 2]\nProbably only`,
+      `the series of\nwhole numbers,\n${String.raw` 1,\ 2,\ 3,\ 4,\ \dots\ \text{etc.} `}\nProbably only`,
     );
   });
 
@@ -2667,5 +2669,646 @@ describe('GutenbergTextService — text update date', () => {
     const cached = await service.fetchAndCacheText(book, BOOK_ID, ctx);
     expect(cached.textUpdated).toBe('2026-09-01');
     expect(http.calls).toHaveLength(1);
+  });
+});
+
+// ── Linear-time scaling helper for HTML & boilerplate scanners ───────────────
+
+/**
+ * Thread CPU per `processRaw` call over sizes doubling from 5k characters to
+ * `maxSize`. Each size is timed three times, each beside a fresh baseline:
+ * the least time stays under an absolute bound, the least growth under 256.
+ */
+function boundsProcessRawGrowth(
+  build: (units: number) => string,
+  unitLength: number,
+  expectedLength: (units: number) => number,
+  maxSize: number,
+  format: 'text/html' | 'text/plain; charset=utf-8' = 'text/html',
+): void {
+  const service = makeService() as unknown as {
+    processRaw(raw: string, format: string): { text: string };
+  };
+  const perCall = (units: number, calls: number) => {
+    const raw = build(units);
+    let text = '';
+    const start = process.threadCpuUsage();
+    for (let i = 0; i < calls; i++) text = service.processRaw(raw, format).text;
+    const elapsed = process.threadCpuUsage(start);
+    expect(text).toHaveLength(expectedLength(units));
+    return (elapsed.user + elapsed.system) / calls;
+  };
+  const BASE = 5000;
+  const baseUnits = Math.ceil(BASE / unitLength);
+  perCall(baseUnits, 32);
+  for (let size = 2 * BASE; size <= maxSize; size *= 2) {
+    const units = Math.ceil(size / unitLength);
+    const calls = Math.max(1, Math.round((32 * BASE) / size));
+    let least = Number.POSITIVE_INFINITY;
+    let leastGrowth = Number.POSITIVE_INFINITY;
+    for (let trial = 0; trial < 3; trial++) {
+      const baseline = perCall(baseUnits, 32);
+      const cpu = perCall(units, calls);
+      least = Math.min(least, cpu);
+      leastGrowth = Math.min(leastGrowth, cpu / Math.max(baseline, 1));
+    }
+    expect(least).toBeLessThan(250_000);
+    expect(leastGrowth).toBeLessThan(256);
+  }
+}
+
+// ── Superscripts and subscripts on the HTML path (#87) ───────────────────────
+
+describe('GutenbergTextService — superscripts and subscripts on the HTML path', () => {
+  let http: FetchMockHarness;
+
+  const storedHtml = async (html: string) => (await fetchHtmlEntry(http, html)).text.trim();
+
+  beforeEach(() => {
+    http = createFetchMock();
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('preserves exponents and indices as book 21076 prints them and finds across them', async () => {
+    const html = [
+      '<p>medians of a triangle intersect in O, ',
+      '<span class="cmmi-8">AB</span><sup><span class="cmr-6">2</span></sup> ',
+      '<span class="cmr-8">+ </span><span class="cmmi-8">BC</span><sup><span class="cmr-6">2</span></sup> ',
+      '<span class="cmr-8">+ </span><span class="cmmi-8">CA</span><sup><span class="cmr-6">2</span></sup> ',
+      '<span class="cmr-8">= 3(</span><span class="cmmi-8">OA</span><sup><span class="cmr-6">2</span></sup> ',
+      '<span class="cmr-8">+ </span><span class="cmmi-8">OB</span><sup><span class="cmr-6">2</span></sup> ',
+      '<span class="cmr-8">+ </span><span class="cmmi-8">OC</span><sup><span class="cmr-6">2</span></sup>',
+      '<span class="cmr-8">).</span></p>',
+    ].join('');
+    const entry = await fetchHtmlEntry(http, html);
+    expect(entry.text.trim()).toBe(
+      'medians of a triangle intersect in O, AB^2 + BC^2 + CA^2 = 3(OA^2 + OB^2 + OC^2).',
+    );
+    expect(makeService().findPassage(entry, 'AB^2 + BC^2 + CA^2', 0)).toMatchObject({
+      length: 18,
+    });
+  });
+
+  it.each([
+    ['a subscript with a single digit', '<p>H<sub>2</sub>O</p>', 'H_{2}O'],
+    ['a subscript with multiple characters', '<p>A<sub>n+1</sub></p>', 'A_{n+1}'],
+    [
+      'a parenthesized superscript wrapped in a span',
+      '<p><span class="cmmi-8">a</span><sup><span class="cmr-6">(13)</span></sup></p>',
+      'a^{(13)}',
+    ],
+    [
+      'a raised Cyrillic letter inside inline markup in a table cell',
+      '<table><tr><td>бг҃обл<sup><i>д</i></sup>гтный</td><td>gloss</td></tr></table>',
+      'бг҃обл^{д}гтный\tgloss',
+    ],
+    ['a single non-digit ASCII superscript', '<p>x<sup>n</sup></p>', 'x^{n}'],
+    ['a non-digit ordinal exponent', '<p>n<sup>th</sup> part</p>', 'n^{th} part'],
+    ['a degree-like symbol superscript', '<p>90<sup>∘</sup></p>', '90^{∘}'],
+    [
+      'a multi-digit superscript and subscript fraction',
+      '<p>14<sup>10</sup>⁄<sub>13</sub></p>',
+      '14^{10}⁄_{13}',
+    ],
+    ['a single-digit fraction compound', '<p>77<sup>1</sup>⁄<sub>2</sub></p>', '77^1⁄_{2}'],
+    [
+      'trailing whitespace hoisted out of sup (21076)',
+      '<p>BF<sup><span class="cmr-7">2</span> </sup>+ CF</p>',
+      'BF^2 + CF',
+    ],
+    [
+      'leading space hoisted out of sup (49965)',
+      '<p><i>present moment</i><sup> 3</sup>.</p>',
+      'present moment ^3.',
+    ],
+    [
+      'leading space hoisted out of non-digit sup (49965)',
+      '<p><u>self</u><sup> B</sup> to</p>',
+      'self ^{B} to',
+    ],
+    [
+      'leading newline and spaces hoisted out of sup (49965)',
+      '<p><i>gloomy</i><sup>\r\n  2</sup>.</p>',
+      'gloomy\n  ^2.',
+    ],
+    ['leading and trailing whitespace hoisted out of sub', '<p>H<sub> 2 </sub>O</p>', 'H _{2} O'],
+    [
+      'a footnote link wrapping sup (13888)',
+      '<p>text<a href="#fn1"><sup>1</sup></a></p>',
+      'text^1',
+    ],
+    ['a footnote link inside sup', '<p>text<sup><a href="#fn2">2</a></sup></p>', 'text^2'],
+    [
+      'a blank sub beside a non-blank sup (49965)',
+      '<p><u>self</u><sub> </sub><sup>F</sup></p>',
+      'self ^{F}',
+    ],
+    ['nested sup inside sup', '<p>2<sup>x<sup>2</sup></sup></p>', '2^{x^2}'],
+    ['nested sub inside sup', '<p>x<sup>a<sub>1</sub></sup></p>', 'x^{a_{1}}'],
+    ['nested sub inside sub', '<p>a<sub>b<sub>c</sub></sub></p>', 'a_{b_{c}}'],
+    [
+      'a skipped page marker inside sup',
+      '<p>x<sup>1<span class="pagenum">[Pg 2]</span>2</sup></p>',
+      'x^{12}',
+    ],
+    [
+      'a space separating a digit from th prevents ordinal suppression',
+      '<p>4 <sup>th</sup></p>',
+      '4 ^{th}',
+    ],
+  ])('formats %s', async (_name, html, expected) => {
+    expect(await storedHtml(html)).toBe(expected);
+  });
+
+  it.each([
+    [
+      'bracketed asterisk (15791)',
+      '<p>word<a class="pginternal"><sup>[*]</sup></a></p>',
+      'word[*]',
+    ],
+    ['bracketed footnote number', '<p>word<sup><a href="#fn1">[1]</a></sup></p>', 'word[1]'],
+    ['bracketed subscript', '<p>x<sub>[a]</sub></p>', 'x[a]'],
+    ['blank sup with space', '<p>a<sup> </sup>b</p>', 'a b'],
+    ['empty sup and sub', '<p>a<sup></sup>b<sub></sub>c</p>', 'abc'],
+    ['lowercase ordinal after digit (49965)', '<p>4<sup>th</sup> line</p>', '4th line'],
+    [
+      'uppercase ordinal after digit',
+      '<p>1<sup>ST</sup>, 2<sup>nd</sup>, 3<sup>Rd</sup></p>',
+      '1ST, 2nd, 3Rd',
+    ],
+    [
+      'ordinal after digit in preceding span',
+      '<p><span>21</span><sup>st</sup> century</p>',
+      '21st century',
+    ],
+    [
+      'data-tex equation inside sup stays verbatim',
+      '<p><sup><img data-tex="x^2"></sup></p>',
+      'x^2',
+    ],
+    ['self-closing sup and sub never swallow text', '<p>a<sup/>b<sub/>c</p>', 'abc'],
+    ['unclosed sup flushes at block boundary', '<p>a<sup>2</p><p>next</p>', 'a2\n\nnext'],
+    ['unclosed sub flushes at EOF', '<p>a<sub>1', 'a1'],
+    [
+      'mismatched nested sub inside closed sup flushes inner raw',
+      '<p>x<sup>a<sub>b</sup>c</p>',
+      'x^{ab}c',
+    ],
+    [
+      'sup and sub inside template emit nothing',
+      '<p>a<template><sup>2</sup><sub>1</sub></template>b</p>',
+      'ab',
+    ],
+    ['sup and sub inside style emit nothing', '<p>a<style><sup>2</sup></style>b</p>', 'ab'],
+    [
+      'sup and sub inside skipped page marker emit nothing',
+      '<p>a<span class="pagenum"><sup>1</sup><sub>2</sub></span>b</p>',
+      'ab',
+    ],
+  ])('keeps %s without corrupting output', async (_name, html, expected) => {
+    expect(await storedHtml(html)).toBe(expected);
+  });
+
+  it('leaves literal <sup> and <sub> untouched in plain-text editions', async () => {
+    const plain = [
+      '*** START OF THE PROJECT GUTENBERG EBOOK PLAIN ***',
+      'Literal <sup>2</sup> and H<sub>2</sub>O stay verbatim.',
+      '*** END OF THE PROJECT GUTENBERG EBOOK PLAIN ***',
+    ].join('\n');
+    http.route({ match: RESOLVED_URL, respond: () => new Response(plain) });
+    const entry = await makeService().fetchAndCacheText(
+      book,
+      BOOK_ID,
+      createMockContext({ errors: gutenbergGetText.errors }),
+    );
+    expect(entry.text).toBe('Literal <sup>2</sup> and H<sub>2</sub>O stay verbatim.');
+  });
+
+  it.each([
+    ['dense sup/sub elements', 'x<sup>2</sup>y<sub>1</sub>', (units: number) => 8 * units],
+    ['unclosed sup tags', 'a<sup>b', (units: number) => 2 * units],
+  ])(
+    'bounds CPU growth reading %s over a 64× span',
+    (_name, unit, expectedLength) => {
+      boundsProcessRawGrowth((units) => unit.repeat(units), unit.length, expectedLength, 320_000);
+    },
+    0,
+  );
+
+  it('bounds CPU growth trimming a long whitespace run inside sup over a 64× span', () => {
+    boundsProcessRawGrowth(
+      (units) => `x<sup>${'  \r\n'.repeat(units)}2</sup>`,
+      4,
+      () => 7,
+      320_000,
+    );
+  }, 0);
+});
+
+// ── Print page numbers on the HTML path (#88) ────────────────────────────────
+
+describe('GutenbergTextService — print page numbers on the HTML path', () => {
+  let http: FetchMockHarness;
+
+  const storedHtml = async (html: string) => (await fetchHtmlEntry(http, html)).text.trim();
+
+  beforeEach(() => {
+    http = createFetchMock();
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('drops standalone page-number lines as book 41654 prints them so find matches across pages', async () => {
+    const html = [
+      '<p>It would be quite impossible',
+      '<span class="pagenum" id="Page_105">[Pg 105]</span>',
+      'to justify this thesis within the limits of the present</p>',
+    ].join('\r\n');
+    const entry = await fetchHtmlEntry(http, html);
+    expect(entry.text.trim()).toBe(
+      'It would be quite impossible\nto justify this thesis within the limits of the present',
+    );
+    expect(
+      makeService().findPassage(entry, 'be quite impossible to justify this', 0),
+    ).toMatchObject({
+      offset: expect.any(Number),
+      length: 35,
+    });
+  });
+
+  it.each([
+    [
+      'pageno inline attached-right (51850)',
+      '<p class="c000"><span class="pageno" id="Page_vi">vi</span>Special attention</p>',
+      'Special attention',
+    ],
+    [
+      'pagenumc standalone (29077)',
+      '<p>before\n<span class="pagenumc">[Pg 12]</span>\nafter</p>',
+      'before\nafter',
+    ],
+    [
+      'nopagenum with nested spans (29360)',
+      '<p>before\n<span class="nopagenum"><a id="Page_1"><span class="noshow">[Pg </span>1<span class="noshow">]</span></a></span>\nafter</p>',
+      'before\nafter',
+    ],
+    [
+      'pagenum with nested spans (29360)',
+      '<p>before\n<span class="pagenum"><a id="Page_x"><span class="noshow">[Pg </span>x<span class="noshow">]</span></a></span>\nafter</p>',
+      'before\nafter',
+    ],
+    [
+      'three-level same-tag nesting',
+      '<p>a<span class="pagenum"><span><span>deep</span>mid</span>outer</span>b</p>',
+      'ab',
+    ],
+    [
+      'multi-class token list on p and div',
+      '<p>one</p><div class="meta pagenum right">[Pg 3]</div><p class="pageno">[4]</p><p>two</p>',
+      'one\n\ntwo',
+    ],
+    [
+      'inline attached-left (79044)',
+      '<p>so that I<span class="pagenum" id="Page_121">[Pg 121]</span> can do</p>',
+      'so that I can do',
+    ],
+    [
+      'mid-word empty a.pagenum (13888)',
+      '<p>char<a class="pagenum" title="Page vi" id="Page_vi"></a>acter</p>',
+      'character',
+    ],
+    [
+      'line-start attached-right (79044)',
+      '<p>my name is not yet\r\n<span class="pagenum" id="Page_256">[Pg 256]</span>put out of question</p>',
+      'my name is not yet\nput out of question',
+    ],
+    [
+      'inline before br (12664)',
+      '<p><span class="i0">I feel the sun upon my hands;</span><span class="pagenum"><a id="Page_9">[9]</a></span><br>\r\nNext line</p>',
+      'I feel the sun upon my hands;\nNext line',
+    ],
+    [
+      'inline space on both sides (29077)',
+      '<p>precisely <span class="pagenum">\r\n<a id="Page_23">23</a></span> as if</p>',
+      'precisely  as if',
+    ],
+    [
+      'standalone marker with leading and trailing spaces/tabs',
+      '<p>one\n  \t<span class="pagenum">[Pg 5]</span> \t \ntwo</p>',
+      'one\ntwo',
+    ],
+    [
+      'two consecutive standalone markers',
+      '<p>one\n<span class="pagenum">[Pg 1]</span>\n<span class="pagenum">[Pg 2]</span>\ntwo</p>',
+      'one\ntwo',
+    ],
+    [
+      'two markers on one standalone line',
+      '<p>one\n<span class="pagenum">[Pg 1]</span> <span class="pagenum">[Pg 2]</span>\ntwo</p>',
+      'one\ntwo',
+    ],
+    [
+      'marker after br preserves afterBreak (79044)',
+      '<h2>CHAPTER V.<br>\r\n<span class="pagenum" id="Page_105">[Pg 105]</span>\r\n<span class="allsmcap">OPENING MANHOOD</span></h2>',
+      'CHAPTER V.\nOPENING MANHOOD',
+    ],
+    [
+      'span.pagenum between verse lines keeps single newline',
+      '<div class="stanza"><div class="verse">Line 1</div>\n<span class="pagenum">[Pg 4]</span>\n<div class="verse">Line 2</div></div>',
+      'Line 1\nLine 2',
+    ],
+    [
+      'div.pagenum between verse lines keeps stanza balance',
+      '<div class="stanza"><div class="verse">Line 1</div>\n<div class="pagenum">[Pg 4]</div>\n<div class="verse">Line 2</div></div>',
+      'Line 1\nLine 2',
+    ],
+    [
+      'self-closing a.pagenum and span.pagenum never swallow text',
+      '<p>a<a class="pagenum" id="Page_10"/>b<span class="pagenum"/>c</p>',
+      'abc',
+    ],
+    [
+      'self-closing standalone marker drops its own line',
+      '<p>one\n<a class="pagenum" id="Page_10"/>\ntwo</p>',
+      'one\ntwo',
+    ],
+    [
+      'void tags with pagenum class emit nothing and never swallow text',
+      '<p>a<hr class="pagenum"><img class="pagenum" data-tex="x">b</p>',
+      'ab',
+    ],
+    [
+      'self-closing same tag inside pagenum does not unbalance depth',
+      '<p>a<span class="pagenum"><span/>[Pg 1]</span>b</p>',
+      'ab',
+    ],
+    [
+      'block, equation, and table inside pagenum emit nothing',
+      '<p>a<div class="pagenum"><img data-tex="x"><table><tr><td>9</td></tr></table></div>b</p>',
+      'ab',
+    ],
+  ])('skips %s', async (_name, html, expected) => {
+    expect(await storedHtml(html)).toBe(expected);
+  });
+
+  it.each([
+    ['linenum', '<p><span class="linenum">5</span>In the beginning</p>', '5In the beginning'],
+    [
+      'pageref',
+      '<p>see <span class="pageref"><span class="cmbx-10">42</span></span></p>',
+      'see 42',
+    ],
+    ['pginternal', '<p><a class="pginternal" href="#ch1">Chapter 1</a></p>', 'Chapter 1'],
+    ['titlepage', '<div class="titlepage">Title Page Text</div>', 'Title Page Text'],
+  ])('keeps %s intact', async (_name, html, expected) => {
+    expect(await storedHtml(html)).toBe(expected);
+  });
+
+  it('keeps literal [Pg N] intact in plain-text editions', async () => {
+    const plain = [
+      '*** START OF THE PROJECT GUTENBERG EBOOK PLAIN ***',
+      'would be quite impossible\n[Pg 105]\nto justify this',
+      '*** END OF THE PROJECT GUTENBERG EBOOK PLAIN ***',
+    ].join('\n');
+    http.route({ match: RESOLVED_URL, respond: () => new Response(plain) });
+    const entry = await makeService().fetchAndCacheText(
+      book,
+      BOOK_ID,
+      createMockContext({ errors: gutenbergGetText.errors }),
+    );
+    expect(entry.text).toBe('would be quite impossible\n[Pg 105]\nto justify this');
+  });
+
+  it('bounds CPU growth skipping deeply nested pagenum spans over a 64× span', () => {
+    boundsProcessRawGrowth(
+      (units) =>
+        `<span class="pagenum">${'<span>'.repeat(units)}x${'</span>'.repeat(units)}</span>y`,
+      13,
+      () => 1,
+      320_000,
+    );
+  }, 0);
+
+  it('bounds CPU growth dropping standalone page markers over a 64× span', () => {
+    boundsProcessRawGrowth(
+      (units) => `a\n${'<span class="pagenum">[Pg 1]</span>\n'.repeat(units)}b`,
+      36,
+      () => 3,
+      320_000,
+    );
+  }, 0);
+
+  it('bounds CPU growth with horizontal spaces before repeated inline page markers over a 64× span', () => {
+    boundsProcessRawGrowth(
+      (units) =>
+        `<p>${' '.repeat(units)}<span class="pagenum">[1]</span>${'§1 x'.repeat(units)}\ny</p>`,
+      5,
+      (units) => 5 * units + 6,
+      320_000,
+    );
+  }, 0);
+});
+
+// ── Trailing "End of Project Gutenberg's" line (#89) ─────────────────────────
+
+describe('GutenbergTextService — trailing End of Project Gutenberg line', () => {
+  let http: FetchMockHarness;
+
+  const wrappedPlain = (body: string) =>
+    [
+      '*** START OF THE PROJECT GUTENBERG EBOOK SAMPLE ***',
+      body,
+      '*** END OF THE PROJECT GUTENBERG EBOOK SAMPLE ***',
+    ].join('\r\n');
+
+  const fetchPlain = async (file: string) => {
+    http.route({ match: RESOLVED_URL, respond: () => new Response(file) });
+    return makeService().fetchAndCacheText(
+      book,
+      BOOK_ID,
+      createMockContext({ errors: gutenbergGetText.errors }),
+    );
+  };
+
+  beforeEach(() => {
+    http = createFetchMock();
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('strips the straight-apostrophe closing line as book 8893 prints it', async () => {
+    const file = wrappedPlain(
+      [
+        'The quotation is from "Atrée et Thyeste."',
+        '',
+        '',
+        "End of Project Gutenberg's Selections from Poe, by J. Montgomery Gambrill",
+        '',
+      ].join('\r\n'),
+    );
+    const entry = await fetchPlain(file);
+    expect(entry.text).toBe('The quotation is from "Atrée et Thyeste."');
+    expect(makeService().findPassage(entry, "End of Project Gutenberg's", 0)).toBeUndefined();
+  });
+
+  it('strips the curly-apostrophe closing line as book 1556 prints it', async () => {
+    const file = wrappedPlain(
+      [
+        'A Daughter of Eve',
+        '',
+        'End of Project Gutenberg’s The Marriage Contract, by Honore de Balzac',
+        '',
+      ].join('\r\n'),
+    );
+    const entry = await fetchPlain(file);
+    expect(entry.text).toBe('A Daughter of Eve');
+  });
+
+  it('strips the closing paragraph from HTML editions too (book 8893 HTML)', async () => {
+    const html = [
+      '<html><body>',
+      '<div id="pg-start-separator"><span>*** START OF THE PROJECT GUTENBERG EBOOK SELECTIONS FROM POE ***</span></div>',
+      '<p>The quotation is from "Atrée et Thyeste."</p>',
+      '<p id="id01088">End of Project Gutenberg\'s Selections from Poe, by J. Montgomery Gambrill</p>',
+      '<footer id="pg-footer"><div id="pg-end-separator"><span>*** END OF THE PROJECT GUTENBERG EBOOK SELECTIONS FROM POE ***</span></div></footer>',
+      '</body></html>',
+    ].join('\n');
+    const entry = await fetchHtmlEntry(http, html);
+    expect(entry.text).toBe('The quotation is from "Atrée et Thyeste."');
+  });
+
+  it.each([
+    [
+      'wrapped multi-line closing paragraph with leading spaces',
+      "Final line.\n\n  End of Project Gutenberg's A Very Long Title,\n  by Some Author\n\n",
+      'Final line.',
+    ],
+    [
+      'plain-text space-only blank line separator and trailing space lines',
+      "Final line.\n   \t \nEnd of Project Gutenberg's Title, by Author\n   \n\t\n",
+      'Final line.',
+    ],
+  ])('strips %s', async (_name, body, expected) => {
+    const entry = await fetchPlain(wrappedPlain(body));
+    expect(entry.text).toBe(expected);
+  });
+
+  it.each([
+    [
+      'an earlier mid-body mention',
+      wrappedPlain("Opening.\n\nEnd of Project Gutenberg's mention in body.\n\nReal ending."),
+      "Opening.\n\nEnd of Project Gutenberg's mention in body.\n\nReal ending.",
+    ],
+    [
+      'a markerless file ending with the line',
+      "Story body.\n\nEnd of Project Gutenberg's Markerless Book, by Author",
+      "Story body.\n\nEnd of Project Gutenberg's Markerless Book, by Author",
+    ],
+    [
+      'a single-paragraph document with no preceding content',
+      wrappedPlain("\n\nEnd of Project Gutenberg's Only Paragraph\n\n"),
+      "End of Project Gutenberg's Only Paragraph",
+    ],
+    [
+      'a line attached to the final paragraph without a blank line',
+      wrappedPlain("Final sentence.\nEnd of Project Gutenberg's Title"),
+      "Final sentence.\nEnd of Project Gutenberg's Title",
+    ],
+    [
+      'ordinary closing lines such as THE END or colophons',
+      wrappedPlain('Final sentence.\n\nTHE END'),
+      'Final sentence.\n\nTHE END',
+    ],
+  ])('leaves %s untouched', async (_name, raw, expected) => {
+    const entry = await fetchPlain(raw);
+    expect(entry.text).toBe(expected);
+  });
+
+  it('bounds CPU growth scanning repeated End of Project Gutenberg lines over a 64× span', () => {
+    const unit = "End of Project Gutenberg's Title\n\n";
+    const head = '*** START OF THE PROJECT GUTENBERG EBOOK T ***\n';
+    const tail = '*** END OF THE PROJECT GUTENBERG EBOOK T ***\n';
+    boundsProcessRawGrowth(
+      (units) => `${head}${unit.repeat(units)}${tail}`,
+      unit.length,
+      (units) => (units - 1) * unit.length - 2,
+      320_000,
+      'text/plain; charset=utf-8',
+    );
+  }, 0);
+
+  it('bounds CPU growth scanning one giant final paragraph over a 64× span', () => {
+    const head = '*** START OF THE PROJECT GUTENBERG EBOOK T ***\n';
+    const tail = '\n*** END OF THE PROJECT GUTENBERG EBOOK T ***\n';
+    boundsProcessRawGrowth(
+      (units) => `${head}${'§1 x'.repeat(units)}\ny${tail}`,
+      4,
+      (units) => 4 * units + 2,
+      320_000,
+      'text/plain; charset=utf-8',
+    );
+  }, 0);
+
+  it('carries sup/sub notation, page-number removal, and footer stripping through structuredContent and content[]', async () => {
+    const config = {
+      gutendexBaseUrl: 'https://catalog.test/books/',
+      gutenbergTextBaseUrl: MIRROR_HOST,
+      mirrorPath: ':memory:',
+    };
+    const storage = createInMemoryStorage();
+    initGutendexService({} as AppConfig, storage, config);
+    initGutenbergTextService(appConfig, storage, config);
+    const html = [
+      '<html><body>',
+      '<div id="pg-start-separator"><span>*** START OF THE PROJECT GUTENBERG EBOOK SAMPLE ***</span></div>',
+      '<p>By the 4<sup>th</sup> law, H<sub>2</sub>O and AB<sup>2</sup> make it',
+      '<span class="pagenum" id="Page_12">[Pg 12]</span>',
+      'quite impossible to miss.</p>',
+      "<p>End of Project Gutenberg's Sample Book, by Author</p>",
+      '<div id="pg-end-separator"><span>*** END OF THE PROJECT GUTENBERG EBOOK SAMPLE ***</span></div>',
+      '</body></html>',
+    ].join('\r\n');
+    http.route({ match: RESOLVED_RDF_URL, respond: () => new Response(bookRdf(htmlOnlyBook)) });
+    http.route({ match: RESOLVED_HTML_URL, respond: () => new Response(html) });
+
+    const found = await runToolContract(gutenbergGetText, {
+      id: BOOK_ID,
+      find: 'make it quite impossible',
+    });
+    expect(found.isError).toBeUndefined();
+    const expectedText = 'By the 4th law, H_{2}O and AB^2 make it\nquite impossible to miss.';
+    expect(found.structuredContent).toMatchObject({
+      text: 'make it\nquite impossible to miss.',
+      totalChars: expectedText.length,
+    });
+    const contentText = found.content.map((block) => ('text' in block ? block.text : '')).join('');
+    expect(contentText).toContain('make it\nquite impossible to miss.');
+    expect(contentText).not.toContain('[Pg 12]');
+    expect(contentText).not.toContain("End of Project Gutenberg's");
+
+    const full = await runToolContract(gutenbergGetText, { id: BOOK_ID });
+    expect(full.structuredContent).toMatchObject({ text: expectedText });
+    expect(full.content.map((block) => ('text' in block ? block.text : '')).join('')).toContain(
+      expectedText,
+    );
+
+    const missingFooter = await runToolContract(gutenbergGetText, {
+      id: BOOK_ID,
+      find: "End of Project Gutenberg's",
+    });
+    expect(missingFooter.isError).toBe(true);
+    expect(missingFooter.structuredContent).toMatchObject({
+      error: { data: { reason: 'passage_not_found' } },
+    });
   });
 });

@@ -1,8 +1,8 @@
 /**
  * @fileoverview Service for fetching and processing plain-text book files from
  * Project Gutenberg. Handles BOM stripping, boilerplate extraction via START/END
- * markers, CRLF normalization, HTML fallback, offset/limit chunking, passage search
- * over the stored text, and a 24-hour tenant-scoped text cache keyed by Gutenberg ID.
+ * markers, CRLF normalization, HTML fallback, offset/limit chunking, and passage search
+ * over the stored text.
  * @module services/gutenberg-text/gutenberg-text-service
  */
 
@@ -23,10 +23,10 @@ import {
 } from '@cyanheads/mcp-ts-core/utils';
 import { SAXParser } from 'parse5-sax-parser';
 import type { ServerConfig } from '@/config/server-config.js';
-import { bestEffortCache } from '@/services/best-effort-cache.js';
 import { type Book, foldSearchText } from '@/services/gutendex/types.js';
 import { withUpstreamDeadline } from '@/services/upstream-deadline.js';
 import { isRejection } from '@/services/upstream-rejection.js';
+import { TextCache } from './text-cache.js';
 import type {
   CachedText,
   FetchedText,
@@ -41,7 +41,6 @@ import type {
  * absolute deadline that also includes its preceding catalog lookup.
  */
 export const READING_UPSTREAM_BUDGET_MS = 50_000;
-const TEXT_TTL_SECONDS = 86_400; // 24 hours
 
 /**
  * The mirror caps each connection at about 0.3–0.4 MB/s, so one carries 15–20 MB
@@ -74,6 +73,62 @@ function stripBom(text: string): string {
 }
 
 /**
+ * Legacy closing line printed just above `*** END OF … ***` in older editions.
+ * Matched only on the first line of the final blank-line-separated paragraph so
+ * mid-body mentions, markerless files, and single-paragraph bodies stay intact.
+ */
+const TRAILING_GUTENBERG_END_RE = /^[ \t]*End of Project Gutenberg['\u2019]s\b/;
+
+/**
+ * Strip a trailing `End of Project Gutenberg's …` paragraph when it sits after
+ * a blank line (spaces/tabs only) with preceding content before `*** END OF … ***`.
+ */
+function stripTrailingGutenbergFooter(body: string): string {
+  let contentEnd = body.length - 1;
+  while (contentEnd >= 0) {
+    const ch = body.charCodeAt(contentEnd);
+    if (ch !== 0x20 && ch !== 0x09 && ch !== 0x0a) break;
+    contentEnd -= 1;
+  }
+  if (contentEnd < 0) return body;
+
+  let paraStart = body.lastIndexOf('\n', contentEnd) + 1;
+  let blankLineStart = -1;
+  while (paraStart > 0) {
+    const prevLineEnd = paraStart - 1;
+    const prevLineStart = prevLineEnd === 0 ? 0 : body.lastIndexOf('\n', prevLineEnd - 1) + 1;
+    let isBlank = true;
+    for (let i = prevLineStart; i < prevLineEnd; i++) {
+      const ch = body.charCodeAt(i);
+      if (ch !== 0x20 && ch !== 0x09) {
+        isBlank = false;
+        break;
+      }
+    }
+    if (isBlank) {
+      blankLineStart = prevLineStart;
+      break;
+    }
+    paraStart = prevLineStart;
+  }
+  if (blankLineStart <= 0) return body;
+
+  let hasPreceding = false;
+  for (let i = blankLineStart - 1; i >= 0; i--) {
+    const ch = body.charCodeAt(i);
+    if (ch !== 0x20 && ch !== 0x09 && ch !== 0x0a) {
+      hasPreceding = true;
+      break;
+    }
+  }
+  if (!hasPreceding) return body;
+
+  const firstLineEnd = body.indexOf('\n', paraStart);
+  const firstLine = body.slice(paraStart, firstLineEnd === -1 ? body.length : firstLineEnd);
+  return TRAILING_GUTENBERG_END_RE.test(firstLine) ? body.slice(0, blankLineStart) : body;
+}
+
+/**
  * Extract the literary content between the START and END markers.
  * Returns null if neither marker is found (rare, malformed file).
  */
@@ -86,7 +141,7 @@ function extractLiteraryContent(text: string): string | null {
   const endIdx = endMatch.index;
 
   if (startIdx >= endIdx) return null;
-  return text.slice(startIdx, endIdx);
+  return stripTrailingGutenbergFooter(text.slice(startIdx, endIdx));
 }
 
 /** The line Gutenberg prints under the release date, in both generated editions. */
@@ -166,11 +221,89 @@ const BLOCK_TAGS = new Set([
 /** End tags that leave a cell, explicitly or by closing what holds it. */
 const CELL_END_TAGS = new Set(['td', 'th', 'tr', 'caption']);
 
+/** HTML void elements never emit an end tag in `parse5-sax-parser`. */
+const VOID_TAGS = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr',
+]);
+
 /** The ASCII whitespace HTML defines, leading a text node. */
 const LEADING_ASCII_WHITESPACE = /^[\t\n\f\r ]+/;
 const ASCII_LAYOUT_WHITESPACE = /^[\t\n\f\r ]*$/;
 const STANZA_CLASS = /(?:^|[\t\n\f\r ])stanza(?=$|[\t\n\f\r ])/;
 const VERSE_CLASS = /(?:^|[\t\n\f\r ])verse(?=$|[\t\n\f\r ])/;
+/** ASCII-whitespace-delimited class tokens that mark print page numbers in Gutenberg HTML. */
+const PAGE_NUMBER_CLASS =
+  /(?:^|[\t\n\f\r ])(?:pagenum|pageno|pagenumc|nopagenum)(?=$|[\t\n\f\r ])/i;
+const HORIZONTAL_SPACES_ONLY = /^[ \t]+$/;
+const LEADING_HORIZONTAL_LINE = /^[ \t]*\r?\n/;
+const SINGLE_ASCII_DIGIT = /^[0-9]$/;
+const BRACKETED_CONTENT = /^\[[^\]]*\]$/;
+const ENGLISH_ORDINAL = /^(?:st|nd|rd|th)$/i;
+
+interface ScriptFrame {
+  chunks: string[];
+  hasEquation: boolean;
+  precededByDigit: boolean;
+  tag: 'sup' | 'sub';
+}
+
+/** Whether `s` from `from` to its end holds only ASCII spaces and tabs. */
+function isHorizontalSpacesFrom(s: string, from: number): boolean {
+  for (let i = from; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    if (ch !== 0x20 && ch !== 0x09) return false;
+  }
+  return true;
+}
+
+/** Whether the last emitted character in `target` is an ASCII digit (`0`–`9`). */
+function endsWithAsciiDigit(target: readonly string[]): boolean {
+  for (let i = target.length - 1; i >= 0; i--) {
+    const part = target[i];
+    if (!part) continue;
+    const code = part.charCodeAt(part.length - 1);
+    return code >= 0x30 && code <= 0x39;
+  }
+  return false;
+}
+
+/**
+ * Render a closed `<sup>` or `<sub>` in Gutenberg's plain-text notation:
+ * `<sub>` as `_{…}`, `<sup>` as `^d` for one ASCII digit else `^{…}`.
+ * Hoists leading/trailing whitespace outside the notation and leaves blank
+ * elements, bracketed markers (`[*]`, `[1]`), `data-tex` equations, and English
+ * `<sup>` ordinals immediately after an ASCII digit untouched.
+ */
+function formatScript({ tag, chunks, precededByDigit, hasEquation }: ScriptFrame): string {
+  const raw = chunks.join('');
+  if (hasEquation) return raw;
+  let start = 0;
+  while (start < raw.length && /\s/.test(raw.charAt(start))) start += 1;
+  if (start === raw.length) return raw;
+  let end = raw.length;
+  while (end > start && /\s/.test(raw.charAt(end - 1))) end -= 1;
+  const lead = raw.slice(0, start);
+  const core = raw.slice(start, end);
+  const trail = raw.slice(end);
+  if (BRACKETED_CONTENT.test(core)) return raw;
+  if (tag === 'sup' && lead === '' && precededByDigit && ENGLISH_ORDINAL.test(core)) return raw;
+  const notation =
+    tag === 'sub' ? `_{${core}}` : SINGLE_ASCII_DIGIT.test(core) ? `^${core}` : `^{${core}}`;
+  return `${lead}${notation}${trail}`;
+}
 
 /**
  * Tokenize HTML once: references decode once, independently of presentation.
@@ -188,6 +321,16 @@ const VERSE_CLASS = /(?:^|[\t\n\f\r ])verse(?=$|[\t\n\f\r ])/;
  * Verse divs inside a stanza div share a line boundary. Between them, drop the
  * markup's whitespace-only nodes while preserving whitespace inside each line.
  *
+ * Print page-number markers (`pagenum`, `pageno`, `pagenumc`, `nopagenum`) are
+ * skipped with same-tag nesting depth before block, table, equation, and script
+ * handling, dropping their own source line when they sit alone on it so sentences
+ * never split into paragraphs across pages.
+ *
+ * `<sup>` and `<sub>` render in Gutenberg's plain-text notation (`^2`, `^{…}`,
+ * `_{…}`), hoisting surrounding whitespace outside the delimiters and keeping
+ * blank elements, `[…]` marks, `data-tex` equations, and digit-preceded English
+ * ordinals plain.
+ *
  * An equation is an image whose `data-tex` holds its TeX, emitted as it stands.
  * That attribute alone decides: equations can carry an empty `alt`, and figures
  * carry descriptive ones.
@@ -197,6 +340,12 @@ function htmlToText(html: string): string {
   const parser = new SAXParser();
   let excluded: string | undefined;
   let templateDepth = 0;
+  let pageSkipTag: string | undefined;
+  let pageSkipDepth = 0;
+  let lineOnlySpaces = true;
+  let pendingMarkerLine = false;
+  const pendingMarkerTrail: string[] = [];
+  const scriptStack: ScriptFrame[] = [];
   let preDepth = 0;
   let afterBreak = false;
   let afterVerse = false;
@@ -208,36 +357,122 @@ function htmlToText(html: string): string {
   const setCellOpen = (open: boolean) => {
     if (cellOpen.length > 0) cellOpen[cellOpen.length - 1] = open;
   };
+  const emitMain = (text: string) => {
+    if (!text) return;
+    chunks.push(text);
+    const nl = text.lastIndexOf('\n');
+    if (nl !== -1) {
+      lineOnlySpaces = isHorizontalSpacesFrom(text, nl + 1);
+    } else if (lineOnlySpaces) {
+      lineOnlySpaces = isHorizontalSpacesFrom(text, 0);
+    }
+  };
+  const emit = (text: string) => {
+    if (!text) return;
+    const frame = scriptStack.at(-1);
+    if (frame) {
+      frame.chunks.push(text);
+    } else {
+      emitMain(text);
+    }
+  };
+  const flushPendingMarker = () => {
+    if (!pendingMarkerLine) return;
+    pendingMarkerLine = false;
+    for (const space of pendingMarkerTrail) emitMain(space);
+    pendingMarkerTrail.length = 0;
+  };
+  const discardPendingMarker = () => {
+    pendingMarkerLine = false;
+    pendingMarkerTrail.length = 0;
+  };
+  const stripTrailingLineSpaces = () => {
+    while (chunks.length > 0) {
+      const last = chunks.at(-1);
+      if (last === undefined) break;
+      let k = last.length;
+      while (k > 0 && (last.charCodeAt(k - 1) === 0x20 || last.charCodeAt(k - 1) === 0x09)) {
+        k -= 1;
+      }
+      if (k === 0) {
+        chunks.pop();
+      } else {
+        if (k < last.length) chunks[chunks.length - 1] = last.slice(0, k);
+        break;
+      }
+    }
+    lineOnlySpaces = true;
+  };
+  const flushScriptsRaw = () => {
+    if (scriptStack.length === 0) return;
+    const frames = scriptStack.splice(0);
+    for (const frame of frames) {
+      for (const part of frame.chunks) emitMain(part);
+    }
+  };
   const ensureLineBoundary = () => {
-    if (!chunks.at(-1)?.endsWith('\n')) chunks.push('\n');
+    if (!chunks.at(-1)?.endsWith('\n')) emitMain('\n');
   };
   /** A `<br>`, or the stray `</br>` a browser also reads as one. */
   const lineBreak = () => {
-    chunks.push('\n');
+    flushPendingMarker();
+    emit('\n');
     if (preDepth === 0) afterBreak = true;
   };
-  parser.on('startTag', ({ tagName, attrs }) => {
+  parser.on('startTag', ({ tagName, attrs, selfClosing }) => {
     if (excluded) return;
     if (tagName === 'template') {
-      templateDepth += 1;
+      if (!selfClosing) templateDepth += 1;
       return;
     }
     if (templateDepth > 0) return;
+    if (pageSkipTag) {
+      if (tagName === pageSkipTag && !selfClosing && !VOID_TAGS.has(tagName)) {
+        pageSkipDepth += 1;
+      }
+      return;
+    }
+    const classAttr = attrs.find(({ name }) => name === 'class')?.value;
+    if (classAttr && PAGE_NUMBER_CLASS.test(classAttr)) {
+      if (!selfClosing && !VOID_TAGS.has(tagName)) {
+        pageSkipTag = tagName;
+        pageSkipDepth = 1;
+      } else if (scriptStack.length === 0 && lineOnlySpaces) {
+        pendingMarkerLine = true;
+      }
+      return;
+    }
     if (tagName === 'title' || tagName === 'script' || tagName === 'style') {
-      excluded = tagName;
+      if (!selfClosing) excluded = tagName;
     } else if (tagName === 'br') {
       lineBreak();
     } else if (tagName === 'img') {
       const tex = attrs.find(({ name }) => name === 'data-tex')?.value;
       if (tex) {
-        chunks.push(tex);
+        flushPendingMarker();
+        emit(tex);
+        const frame = scriptStack.at(-1);
+        if (frame) frame.hasEquation = true;
         afterBreak = false;
         afterVerse = false;
       }
+    } else if (tagName === 'sup' || tagName === 'sub') {
+      if (!selfClosing) {
+        flushPendingMarker();
+        const target = scriptStack.at(-1)?.chunks ?? chunks;
+        scriptStack.push({
+          tag: tagName,
+          chunks: [],
+          precededByDigit: endsWithAsciiDigit(target),
+          hasEquation: false,
+        });
+      }
     } else if (BLOCK_TAGS.has(tagName)) {
+      flushScriptsRaw();
+      discardPendingMarker();
       let verse = false;
       if (tagName === 'div') {
-        const classes = attrs.find(({ name }) => name === 'class')?.value ?? '';
+        const classes = classAttr ?? '';
         const stanza = STANZA_CLASS.test(classes);
         verse = !stanza && stanzaDivs.length > 0 && VERSE_CLASS.test(classes);
         if (stanza || stanzaDivs.length > 0) stanzaDivs.push(verse);
@@ -246,10 +481,12 @@ function htmlToText(html: string): string {
         ensureLineBoundary();
         afterVerse = false;
       } else {
-        chunks.push('\n\n');
+        emitMain('\n\n');
       }
-      if (tagName === 'pre') preDepth += 1;
+      if (tagName === 'pre' && !selfClosing) preDepth += 1;
     } else if (tagName === 'tr' || tagName === 'table') {
+      flushScriptsRaw();
+      discardPendingMarker();
       ensureLineBoundary();
       if (tagName === 'table') {
         outerRowCells.push(cellsInRow);
@@ -259,10 +496,14 @@ function htmlToText(html: string): string {
       }
       cellsInRow = 0;
     } else if (tagName === 'td' || tagName === 'th') {
-      if (cellsInRow > 0) chunks.push('\t');
+      flushScriptsRaw();
+      discardPendingMarker();
+      if (cellsInRow > 0) emitMain('\t');
       cellsInRow += 1;
       setCellOpen(true);
     } else if (tagName === 'caption') {
+      flushScriptsRaw();
+      discardPendingMarker();
       setCellOpen(true);
     }
   });
@@ -275,14 +516,46 @@ function htmlToText(html: string): string {
       if (tagName === 'template') templateDepth -= 1;
       return;
     }
-    if (tagName === 'tr' || tagName === 'table') ensureLineBoundary();
-    else if (tagName === 'br') lineBreak();
-    else if (BLOCK_TAGS.has(tagName)) {
+    if (pageSkipTag) {
+      if (tagName === pageSkipTag) {
+        pageSkipDepth -= 1;
+        if (pageSkipDepth === 0) {
+          pageSkipTag = undefined;
+          if (scriptStack.length === 0 && lineOnlySpaces) {
+            pendingMarkerLine = true;
+          }
+        }
+      }
+      return;
+    }
+    if (tagName === 'sup' || tagName === 'sub') {
+      let idx = scriptStack.length - 1;
+      while (idx >= 0 && scriptStack[idx]?.tag !== tagName) idx -= 1;
+      const frame = idx >= 0 ? scriptStack[idx] : undefined;
+      if (!frame) return;
+      for (let i = idx + 1; i < scriptStack.length; i++) {
+        const inner = scriptStack[i];
+        if (!inner) continue;
+        for (const part of inner.chunks) frame.chunks.push(part);
+      }
+      scriptStack.length = idx;
+      emit(formatScript(frame));
+      return;
+    }
+    if (tagName === 'tr' || tagName === 'table') {
+      flushScriptsRaw();
+      discardPendingMarker();
+      ensureLineBoundary();
+    } else if (tagName === 'br') {
+      lineBreak();
+    } else if (BLOCK_TAGS.has(tagName)) {
+      flushScriptsRaw();
+      discardPendingMarker();
       if (tagName === 'div' && stanzaDivs.pop()) {
         ensureLineBoundary();
         afterVerse = preDepth === 0;
       } else {
-        chunks.push('\n\n');
+        emitMain('\n\n');
       }
       if (tagName === 'pre' && preDepth > 0) preDepth -= 1;
     }
@@ -290,11 +563,13 @@ function htmlToText(html: string): string {
       cellOpen.pop();
       cellsInRow = outerRowCells.pop() ?? 0;
     } else if (CELL_END_TAGS.has(tagName)) {
+      flushScriptsRaw();
+      discardPendingMarker();
       setCellOpen(false);
     }
   });
   parser.on('text', ({ text }) => {
-    if (excluded || templateDepth > 0) return;
+    if (excluded || templateDepth > 0 || pageSkipTag) return;
     if (cellOpen.at(-1) === false && !/\S/.test(text)) return;
     if (afterVerse && preDepth === 0 && ASCII_LAYOUT_WHITESPACE.test(text)) return;
     afterVerse = false;
@@ -304,9 +579,26 @@ function htmlToText(html: string): string {
       if (!visible) return;
     }
     afterBreak = false;
-    chunks.push(visible);
+    if (pendingMarkerLine) {
+      if (HORIZONTAL_SPACES_ONLY.test(visible)) {
+        pendingMarkerTrail.push(visible);
+        return;
+      }
+      const lineEnd = LEADING_HORIZONTAL_LINE.exec(visible);
+      if (lineEnd) {
+        discardPendingMarker();
+        stripTrailingLineSpaces();
+        visible = visible.slice(lineEnd[0].length);
+        if (!visible) return;
+      } else {
+        flushPendingMarker();
+      }
+    }
+    emit(visible);
   });
   parser.end(html);
+  flushScriptsRaw();
+  flushPendingMarker();
   return chunks.join('');
 }
 
@@ -415,10 +707,12 @@ function inconsistentRange(id: number, answer: string): McpError {
 
 export class GutenbergTextService {
   private readonly textBaseUrl: string;
+  private readonly cache: TextCache;
 
-  constructor(_config: AppConfig, _storage: StorageService, serverConfig: ServerConfig) {
+  constructor(config: AppConfig, storage: StorageService, serverConfig: ServerConfig) {
     const base = serverConfig.gutenbergTextBaseUrl;
     this.textBaseUrl = base.endsWith('/') ? base.slice(0, -1) : base;
+    this.cache = new TextCache(storage, config.storage.providerType === 'in-memory');
   }
 
   /**
@@ -750,9 +1044,7 @@ export class GutenbergTextService {
     ctx: Context,
     deadlineAtMs = Date.now() + READING_UPSTREAM_BUDGET_MS,
   ): Promise<CachedText> {
-    const cacheKey = `gutenberg/text/v6/${id}`;
-
-    const cached = await ctx.state.get<CachedText>(cacheKey);
+    const cached = await this.cache.get(id, ctx);
     if (cached) {
       ctx.log.debug('Text cache hit', { id });
       return cached;
@@ -799,7 +1091,7 @@ export class GutenbergTextService {
 
     const entry: CachedText = { ...processed, title: book.title };
 
-    await bestEffortCache(ctx, cacheKey, entry, TEXT_TTL_SECONDS);
+    await this.cache.set(id, entry, ctx);
     return entry;
   }
 
