@@ -18,7 +18,7 @@ import { getGutendexService } from '@/services/gutendex/gutendex-service.js';
 export const gutenbergGetText = tool('gutenberg_get_text', {
   title: 'Get Gutenberg Book Text',
   description:
-    'Retrieve the plain-text content of a Project Gutenberg book, stripped of the standard license header and footer. Front matter such as producer credits, the title page, contents, and prefaces stays in the text. For long works — novels routinely run 500KB–2MB — use offset and limit to read in chunks rather than fetching the whole book at once, or pass find to jump to a known passage without paging. The response reports totalChars and remainingChars for reliable pagination, and textUpdated for the revision those offsets belong to. Prefers UTF-8 plain text; falls back to an HTML edition converted to text; refuses audio books (media_type "Sound") with a clear error.',
+    'Retrieve the plain-text content of a Project Gutenberg book, stripped of the standard license header and footer. Front matter such as producer credits, the title page, contents, and prefaces stays in the text. For long works — novels routinely run 500KB–2MB — use offset and limit to read in chunks rather than fetching the whole book at once, or pass find to jump to a known passage without paging. The response reports totalChars and remainingChars for reliable pagination, textUpdated for the revision those offsets belong to, and copyright for the edition\'s catalog copyright status. Prefers UTF-8 plain text; falls back to an HTML edition converted to text; refuses audio books (media_type "Sound") with a clear error.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   inputAliases: { book_id: 'id' },
 
@@ -73,7 +73,7 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
     text: z
       .string()
       .describe(
-        'The requested chunk of literary text, stripped of Gutenberg license boilerplate. Encoding: UTF-8. Line endings: normalized to LF. In text converted from HTML, an equation the edition stores with its TeX source appears in place as that TeX.',
+        'The requested chunk of literary text, stripped of Gutenberg license boilerplate. Encoding: UTF-8. Line endings: normalized to LF. In text converted from HTML, an equation the edition stores with its TeX source appears in place as that TeX. Print page-number markers are omitted, and superscripts/subscripts read as ^2, ^{...}, or _{...} (ordinals directly after a digit and [...] stay plain).',
       ),
     offset: z
       .number()
@@ -113,6 +113,12 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
       .nullable()
       .describe(
         'Date (YYYY-MM-DD) on the "Most recently updated" line of the source file\'s header, naming the revision that offsets in this text belong to. Null when the header has no such line, or none that gives one clear date. This is not the ebook release date.',
+      ),
+    copyright: z
+      .boolean()
+      .nullable()
+      .describe(
+        'Copyright status: false = public domain in the USA, true = under copyright, null = unknown.',
       ),
     provenance: z
       .string()
@@ -350,6 +356,7 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
       remainingChars: chunk.remainingChars,
       hasMore: chunk.hasMore,
       textUpdated: cached.textUpdated,
+      copyright: book.copyright,
       provenance,
       sourceFormat: chunk.sourceFormat,
       ...(match && { match }),
@@ -370,8 +377,14 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
     );
     lines.push('');
     lines.push('---');
+    const copyrightLabel =
+      result.copyright === false
+        ? 'Public Domain (USA)'
+        : result.copyright === true
+          ? 'Under Copyright'
+          : 'Unknown';
     lines.push(
-      `Requested limit: ${result.requestedLimit.toLocaleString()} | Applied limit: ${result.appliedLimit.toLocaleString()} | Text last updated: ${result.textUpdated ?? 'Not available'}`,
+      `Requested limit: ${result.requestedLimit.toLocaleString()} | Applied limit: ${result.appliedLimit.toLocaleString()} | Text last updated: ${result.textUpdated ?? 'Not available'} | Copyright: ${copyrightLabel}`,
     );
     lines.push('');
     if (result.match) {

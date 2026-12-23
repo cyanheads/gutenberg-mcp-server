@@ -7,11 +7,12 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import {
+  createInMemoryStorage,
   createMockContext,
   type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gutenbergGetText } from '@/mcp-server/tools/definitions/gutenberg-get-text.tool.js';
 import { GutenbergTextService } from '@/services/gutenberg-text/gutenberg-text-service.js';
@@ -101,6 +102,9 @@ const cachedText: CachedText = {
   textUpdated: null,
 };
 
+/** The one app setting the text service reads. */
+const appConfig = { storage: { providerType: 'in-memory' } };
+
 /** The real service class, so chunking and matching run unmocked. */
 function realTextService(): GutenbergTextService {
   return new (
@@ -109,7 +113,7 @@ function realTextService(): GutenbergTextService {
       _s: unknown,
       _sc: unknown,
     ) => GutenbergTextService
-  )(null, null, {
+  )(appConfig, null, {
     gutenbergTextBaseUrl: 'https://gutenberg.pglaf.org',
     gutendexBaseUrl: 'https://gutendex.com/books/',
   });
@@ -154,7 +158,7 @@ describe('gutenbergGetText — happy path', () => {
     });
     mockTextService.fetchAndCacheText.mockImplementation(
       async (book: Book, id: number, ctx: Context) => {
-        await ctx.state.set(`gutenberg/text/v6/${id}`, {
+        await ctx.state.set(`gutenberg/text/v7/${id}`, {
           ...cachedText,
           title: 'Peter Pan : $b [Peter and Wendy]',
         });
@@ -284,6 +288,58 @@ describe('gutenbergGetText — happy path', () => {
 
     expect(input.offset).toBe(0);
     expect(input.limit).toBe(20000);
+  });
+});
+
+// ── Copyright status (#91) ───────────────────────────────────────────────────
+
+describe('gutenbergGetText — copyright status (#91)', () => {
+  it.each([
+    [false, 'Public Domain (USA)'],
+    [true, 'Under Copyright'],
+    [null, 'Unknown'],
+  ] as const)(
+    'reports copyright=%j as %j on both surfaces across ordinary reads, paging, find, and textUpdated states',
+    async (copyright, label) => {
+      mockGutendexService.getBook.mockResolvedValue({ ...textBook, copyright });
+      for (const textUpdated of ['2026-09-01', null] as const) {
+        mockTextService.fetchAndCacheText.mockResolvedValue({ ...cachedText, textUpdated });
+        for (const args of [{}, { offset: 20, limit: 10 }, { find: 'enterprise' }]) {
+          const result = await runToolContract(gutenbergGetText, { id: 84, ...args });
+          expect(result.isError).toBeFalsy();
+          expect(gutenbergGetText.output.parse(result.structuredContent).copyright).toBe(copyright);
+          const rendered = contentText(result);
+          const expectedMeta = `Text last updated: ${textUpdated ?? 'Not available'} | Copyright: ${label}`;
+          expect(rendered).toContain(expectedMeta);
+          expect(readBack(rendered).text).toContain(expectedMeta);
+        }
+      }
+    },
+  );
+
+  it('reads copyright from the fresh catalog record on text cache hits without re-fetching text', async () => {
+    const storage = createInMemoryStorage();
+    const realSvc = new GutenbergTextService(appConfig as never, storage, {
+      gutenbergTextBaseUrl: 'https://gutenberg.pglaf.org',
+      gutendexBaseUrl: 'https://gutendex.com/books/',
+      mirrorPath: ':memory:',
+    });
+    mockTextService.fetchAndCacheText.mockImplementation(
+      async (book: Book, id: number, ctx: Context) => {
+        await ctx.state.set(`gutenberg/text/v7/${id}`, cachedText);
+        return realSvc.fetchAndCacheText(book, id, ctx);
+      },
+    );
+
+    mockGutendexService.getBook.mockResolvedValue({ ...textBook, id: 5200, copyright: true });
+    const copyrighted = await runToolContract(gutenbergGetText, { id: 5200 });
+    expect(gutenbergGetText.output.parse(copyrighted.structuredContent).copyright).toBe(true);
+    expect(contentText(copyrighted)).toContain('Copyright: Under Copyright');
+
+    mockGutendexService.getBook.mockResolvedValue({ ...textBook, id: 5200, copyright: false });
+    const publicDomain = await runToolContract(gutenbergGetText, { id: 5200 });
+    expect(gutenbergGetText.output.parse(publicDomain.structuredContent).copyright).toBe(false);
+    expect(contentText(publicDomain)).toContain('Copyright: Public Domain (USA)');
   });
 });
 
@@ -872,7 +928,7 @@ describe('GutenbergTextService.processRaw — boilerplate stripping', () => {
         _s: unknown,
         _sc: unknown,
       ) => GutenbergTextService
-    )(null, null, {
+    )(appConfig, null, {
       gutenbergTextBaseUrl: 'https://gutenberg.pglaf.org',
       gutendexBaseUrl: 'https://gutendex.com/books/',
     });
@@ -1202,6 +1258,7 @@ describe('gutenbergGetText — format()', () => {
     remainingChars: 447962,
     hasMore: true,
     textUpdated: '2026-02-10' as string | null,
+    copyright: false as boolean | null,
     provenance:
       'Project Gutenberg eBook #84: Frankenstein — https://www.gutenberg.org/ebooks/84 — License: www.gutenberg.org/license',
     sourceFormat: 'text/plain; charset=utf-8' as const,
@@ -1299,10 +1356,15 @@ describe('gutenbergGetText — format()', () => {
     expect(text).toContain('offset=6658, and no find to read the next chunk');
   });
 
-  it('renders the text update date, and says when there is none', () => {
-    expect(render(baseOutput)).toContain(' | Text last updated: 2026-02-10\n');
-    expect(render({ ...baseOutput, textUpdated: null })).toContain(
-      ' | Text last updated: Not available\n',
+  it('renders the text update date and copyright status beside each other', () => {
+    expect(render(baseOutput)).toContain(
+      ' | Text last updated: 2026-02-10 | Copyright: Public Domain (USA)\n',
+    );
+    expect(render({ ...baseOutput, textUpdated: null, copyright: true })).toContain(
+      ' | Text last updated: Not available | Copyright: Under Copyright\n',
+    );
+    expect(render({ ...baseOutput, textUpdated: null, copyright: null })).toContain(
+      ' | Text last updated: Not available | Copyright: Unknown\n',
     );
   });
 
@@ -1329,7 +1391,7 @@ describe('gutenbergGetText — format()', () => {
       `[84] ${output.title}`,
       'Characters 0–37 of 448,000 | Length: 38 UTF-16 code units | 0 remaining | hasMore: false | Format: text/plain; charset=utf-8',
       '---',
-      'Requested limit: 20,000 | Applied limit: 20,000 | Text last updated: 2026-02-10',
+      'Requested limit: 20,000 | Applied limit: 20,000 | Text last updated: 2026-02-10 | Copyright: Public Domain (USA)',
       output.text,
       '---',
       'End of book.',
@@ -1412,7 +1474,7 @@ describe('GutenbergTextService.resolveTextUrl — mirror sourcing', () => {
         _s: unknown,
         _sc: unknown,
       ) => GutenbergTextService
-    )(null, null, {
+    )(appConfig, null, {
       gutenbergTextBaseUrl: 'https://gutenberg.pglaf.org',
       gutendexBaseUrl: 'https://gutendex.com/books/',
     });
@@ -1528,7 +1590,7 @@ describe('gutenbergGetText — catalog record lookup', () => {
     };
     const storage = createInMemoryStorage();
     const catalog = new GutendexService({} as never, storage, config);
-    const text = new GutenbergTextService({} as never, storage, config);
+    const text = new GutenbergTextService(appConfig as never, storage, config);
     mockGutendexService.getBook.mockImplementation(
       (id: number, ctx: Context, deadlineAtMs?: number) => catalog.getBook(id, ctx, deadlineAtMs),
     );
@@ -1690,4 +1752,42 @@ describe('gutenbergGetText — catalog record lookup', () => {
     expect(result.structuredContent).toMatchObject({ error: { data: { reason } } });
     expect(services.http.calls.map((call) => call.request.url)).toEqual([recordUrl(79964)]);
   });
+
+  it.each([
+    ['Public domain in the USA.', (xml: string) => xml, false, 'Copyright: Public Domain (USA)'],
+    [
+      'Copyrighted',
+      (xml: string) =>
+        xml.replace(
+          /<dcterms:rights>[\s\S]*?<\/dcterms:rights>/,
+          '<dcterms:rights>Copyrighted. Read the copyright notice inside this book for details.</dcterms:rights>',
+        ),
+      true,
+      'Copyright: Under Copyright',
+    ],
+    [
+      'unknown rights',
+      (xml: string) => xml.replace(/<dcterms:rights>[\s\S]*?<\/dcterms:rights>/, ''),
+      null,
+      'Copyright: Unknown',
+    ],
+  ] as const)(
+    'propagates %s from per-book RDF to both surfaces with zero extra HTTP requests',
+    async (_label, edit, expectedCopyright, expectedLine) => {
+      using services = await realServices();
+      const xml = await record(79964, edit);
+      services.http.route({ match: recordUrl(79964), respond: () => new Response(xml) });
+      services.http.route({ match: textUrl(79964), respond: () => new Response(BOOK_TEXT) });
+
+      const result = await runToolContract(gutenbergGetText, { id: 79964 });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ copyright: expectedCopyright });
+      expect(contentText(result)).toContain(expectedLine);
+      expect(services.http.calls.map((call) => call.request.url)).toEqual([
+        recordUrl(79964),
+        textUrl(79964),
+      ]);
+    },
+  );
 });
