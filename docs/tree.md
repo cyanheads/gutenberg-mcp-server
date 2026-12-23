@@ -1,6 +1,6 @@
 # gutenberg-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 17:56:38
+Generated on: 2026-12-22 13:52:43
 
 ```text
 gutenberg-mcp-server/
@@ -167,6 +167,7 @@ gutenberg-mcp-server/
 │   │   │   └── rdf-book-parser.ts
 │   │   ├── gutenberg-text/
 │   │   │   ├── gutenberg-text-service.ts
+│   │   │   ├── text-cache.ts
 │   │   │   └── types.ts
 │   │   ├── gutendex/
 │   │   │   ├── gutendex-service.ts
@@ -213,7 +214,8 @@ gutenberg-mcp-server/
 │   │   │   ├── rdf-archive-stream.test.ts
 │   │   │   └── rdf-book-parser.test.ts
 │   │   ├── gutenberg-text/
-│   │   │   └── gutenberg-text-service.test.ts
+│   │   │   ├── gutenberg-text-service.test.ts
+│   │   │   └── text-cache.test.ts
 │   │   ├── gutendex/
 │   │   │   ├── gutendex-mirror-read-path.test.ts
 │   │   │   ├── gutendex-service.test.ts
