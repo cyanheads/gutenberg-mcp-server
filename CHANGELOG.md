@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-22 · ⚠️ Breaking
+
+Catalog mirror folds quotes, initials, and dashes (breaking for dash-only filters), live paging adapts to larger Gutendex pages, HTML conversion cleans page markers and sup/sub, and gutenberg_get_text adds copyright with a 256 MiB in-memory cache.
+
 ## [0.3.6](changelog/0.3.x/0.3.6.md) — 2026-12-15
 
 Find whole words in a book, see when its text was last updated, and read the equations in converted HTML editions. Accent-only filters and reversed year ranges now fail with a named error.

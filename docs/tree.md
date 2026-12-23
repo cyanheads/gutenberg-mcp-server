@@ -1,6 +1,6 @@
 # gutenberg-mcp-server - Directory Structure
 
-Generated on: 2026-12-22 13:52:43
+Generated on: 2026-12-23 07:41:48
 
 ```text
 gutenberg-mcp-server/
@@ -27,6 +27,7 @@ gutenberg-mcp-server/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
+│   ├── 0.4.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
