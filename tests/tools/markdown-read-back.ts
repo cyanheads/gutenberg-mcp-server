@@ -7,7 +7,7 @@
  */
 
 import type { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import MarkdownIt, { type Token } from 'markdown-it';
 
 const parser = new MarkdownIt('commonmark');

@@ -14,7 +14,7 @@ import {
   type FetchMockHarness,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gutenbergGetBook } from '@/mcp-server/tools/definitions/gutenberg-get-book.tool.js';
 import type { Book } from '@/services/gutendex/types.js';
