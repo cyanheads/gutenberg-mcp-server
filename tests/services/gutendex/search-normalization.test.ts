@@ -3,7 +3,89 @@
  * @module tests/services/gutendex/search-normalization.test
  */
 import { describe, expect, it } from 'vitest';
-import { foldSearchText, isReadable, normalizeSearchParams } from '@/services/gutendex/types.js';
+import {
+  foldCatalogPhrase,
+  foldCatalogText,
+  foldSearchText,
+  isReadable,
+  normalizeSearchParams,
+} from '@/services/gutendex/types.js';
+
+describe('catalog text folding', () => {
+  it('characterizes foldSearchText as lowercase plus Greek final sigma only', () => {
+    expect(foldSearchText('Σς ÉLÉPHANT “Alice’s” H.G.Wells Moby-Dick')).toBe(
+      'σσ éléphant “alice’s” h.g.wells moby-dick',
+    );
+  });
+
+  it('characterizes existing foldCatalogText accent, NFKD, and special-letter mappings', () => {
+    expect(foldCatalogText('Æ Œ Ø ß Ł Ð Þ É Σς')).toBe('ae oe o ss l d th e σσ');
+    expect(foldCatalogText('e\u0301 \u0301')).toBe('e ');
+    expect(foldCatalogText('«Educação» 5′ ʻAbdu')).toBe('«educacao» 5′ ʻabdu');
+    expect(foldCatalogText("Mr.Smith Ph.D. St.John O'Brien")).toBe(
+      "mr.smith ph.d. st.john o'brien",
+    );
+  });
+
+  it('folds typographic quotes to straight ASCII while leaving guillemets, primes, and okina literal', () => {
+    expect(foldCatalogText('‘Alice’s’ “Fables”')).toBe("'alice's' \"fables\"");
+    expect(foldCatalogText('«Educação» 5′ ʻAbdu’l-Bahá')).toBe("«educacao» 5′ ʻabdu'l baha");
+    expect(foldCatalogText('O’Brien')).toBe("o'brien");
+  });
+
+  it('folds Unicode dashes and minus sign to spaces, inserts initial spacing, and collapses whitespace', () => {
+    expect(foldCatalogText('Moby-Dick')).toBe('moby dick');
+    expect(foldCatalogText('England -- Fiction')).toBe('england fiction');
+    expect(foldCatalogText('1950–1957 — Volume −1')).toBe('1950 1957 volume 1');
+    expect(foldCatalogText('H.G. Wells')).toBe('h. g. wells');
+    expect(foldCatalogText('H.G.Wells')).toBe('h. g. wells');
+    expect(foldCatalogText('J.R.R. Tolkien')).toBe('j. r. r. tolkien');
+    expect(foldCatalogText('E.T.A. Hoffmann')).toBe('e. t. a. hoffmann');
+    expect(foldCatalogText('J.-K. Huysmans')).toBe('j. k. huysmans');
+    expect(foldCatalogText('J.-K.Huysmans')).toBe('j. k. huysmans');
+    expect(foldCatalogText('É.Z.')).toBe('e. z.');
+    expect(foldCatalogText('E\u0301.Z.')).toBe('e. z.');
+    expect(foldCatalogText('А.С. Пушкин')).toBe('а. с. пушкин');
+    expect(foldCatalogText("D'A.B. Smith")).toBe("d'a. b. smith");
+    expect(foldCatalogText('2a.b')).toBe('2a.b');
+    expect(foldCatalogText('-foo')).toBe(' foo');
+    expect(foldCatalogText('foo-')).toBe('foo ');
+    expect(foldCatalogPhrase('  -foo -- bar—baz\t\n ')).toBe('foo bar baz');
+  });
+
+  it.each([
+    ['chained initials', (size: number) => 'a.'.repeat(Math.ceil(size / 2)).slice(0, size)],
+    ['long dash run', (size: number) => '-'.repeat(size)],
+    [
+      'alternating initial, dash, and combining marks',
+      (size: number) => 'e\u0301.z\u0301.-'.repeat(Math.ceil(size / 6)).slice(0, size),
+    ],
+    [
+      'one long line ending in a break',
+      (size: number) => `${'a.b-c '.repeat(Math.ceil(size / 6)).slice(0, size - 2)}\ny`,
+    ],
+    ['breaks throughout', (size: number) => '  \r\n'.repeat(Math.ceil(size / 4)).slice(0, size)],
+  ])(
+    'bounds foldCatalogText CPU over a 64× span for %s',
+    (_label, makeInput) => {
+      const measure = (size: number) => {
+        const input = makeInput(size);
+        const start = process.threadCpuUsage();
+        for (let i = 0; i < 8; i++) foldCatalogText(input);
+        const elapsed = process.threadCpuUsage(start);
+        return elapsed.user + elapsed.system;
+      };
+      measure(5000);
+      for (let size = 10000; size <= 320000; size *= 2) {
+        const baseline = measure(5000);
+        const cpu = measure(size);
+        expect(cpu).toBeLessThan(2_000_000);
+        expect(cpu / Math.max(baseline, 1)).toBeLessThan(256);
+      }
+    },
+    0,
+  );
+});
 
 describe('normalizeSearchParams', () => {
   it('normalizes only MIME type and subtype casing', () => {
@@ -102,7 +184,14 @@ describe('normalizeSearchParams', () => {
       expect(normalizeSearchParams({ [field]: '\u{b4}l\u{e9}phant % !!!' })[field]).toBe(
         '\u{b4}l\u{e9}phant % !!!',
       );
+      expect(normalizeSearchParams({ [field]: 'a - b -- – — − c' })[field]).toBe('a b c');
+      expect(normalizeSearchParams({ [field]: '- -- – — −' })[field]).toBeUndefined();
+      expect(normalizeSearchParams({ [field]: 'H.G.Wells' })[field]).toBe('H.G.Wells');
+      expect(normalizeSearchParams({ [field]: '-foo moby-dick foo-' })[field]).toBe(
+        '-foo moby-dick foo-',
+      );
     }
+    expect(normalizeSearchParams({ topic: ' - — ' }).topic).toBeUndefined();
   });
 
   it.each(['<', '<p', 'a\r\n\t', '\0 \n', '%_', '\u{301}\u{323}', '\u{b4}elephant\n'])(

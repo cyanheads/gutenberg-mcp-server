@@ -40,6 +40,7 @@ const rawBookSchema = z.object({
  */
 export const rawBooksPageSchema = z.object({
   count: z.number().int().nonnegative(),
+  next: z.string().nullable().optional(),
   results: z.array(rawBookSchema),
 });
 
@@ -136,22 +137,91 @@ export function foldSearchText(value: string): string {
   return value.toLowerCase().replaceAll('ς', 'σ');
 }
 
-/**
- * Catalog substring matching ignores accents and expands letters NFKD leaves intact,
- * in time linear in the text's length.
- */
-export function foldCatalogText(value: string): string {
-  return foldSearchText(value)
+const NON_ASCII_RE = /\P{ASCII}/u;
+const ASCII_SPACE_RE = /\s/;
+const ASCII_SPACES_RE = /\s+/g;
+const UNICODE_SPACE_RE = /\s/u;
+const UNICODE_SPACES_RE = /\s+/gu;
+/** Single-letter initial followed directly by another letter, without splitting multi-letter prefixes like `Mr.Smith`. */
+const ASCII_INITIAL_BOUNDARY_RE = /(?<=^|[^a-z0-9])([a-z]\.)(?=[a-z])/g;
+const INITIAL_BOUNDARY_RE = /(?<=^|[^\p{L}\p{Nd}])(\p{L}\.)(?=\p{L})/gu;
+/** Non-NFKD letter expansions, typographic quotes, and Unicode dashes folded in one linear pass. */
+const FOLD_CHAR_RE = /[æœøßłðþ\u2018\u2019\u201c\u201d\p{Pd}\u2212]/gu;
+const FOLD_REPLACEMENTS = new Map<string, string>([
+  ['æ', 'ae'],
+  ['œ', 'oe'],
+  ['ø', 'o'],
+  ['ß', 'ss'],
+  ['ł', 'l'],
+  ['ð', 'd'],
+  ['þ', 'th'],
+  ['\u2018', "'"],
+  ['\u2019', "'"],
+  ['\u201c', '"'],
+  ['\u201d', '"'],
+]);
+
+/** Shared catalog fold before initial-boundary splitting and whitespace collapsing. */
+function foldCatalogBase(value: string): { base: string; ascii: boolean } {
+  if (!NON_ASCII_RE.test(value)) {
+    const lower = value.toLowerCase();
+    return { base: lower.includes('-') ? lower.replaceAll('-', ' ') : lower, ascii: true };
+  }
+  const base = foldSearchText(value)
     .replaceAll(/\p{M}/gu, '')
     .normalize('NFKD')
     .replaceAll(/\p{M}/gu, '')
-    .replaceAll('æ', 'ae')
-    .replaceAll('œ', 'oe')
-    .replaceAll('ø', 'o')
-    .replaceAll('ß', 'ss')
-    .replaceAll('ł', 'l')
-    .replaceAll('ð', 'd')
-    .replaceAll('þ', 'th');
+    .replaceAll(FOLD_CHAR_RE, (ch) => FOLD_REPLACEMENTS.get(ch) ?? ' ');
+  return { base, ascii: false };
+}
+
+function collapseSpaces(value: string, ascii: boolean): string {
+  if (ascii) {
+    return ASCII_SPACE_RE.test(value) ? value.replaceAll(ASCII_SPACES_RE, ' ') : value;
+  }
+  return UNICODE_SPACE_RE.test(value) ? value.replaceAll(UNICODE_SPACES_RE, ' ') : value;
+}
+
+/**
+ * Catalog substring matching ignores accents, expands letters NFKD leaves intact, folds
+ * typographic quotes and Unicode dashes, spaces unspaced initials, and collapses whitespace,
+ * in time linear in the text's length.
+ */
+export function foldCatalogText(value: string): string {
+  const { base, ascii } = foldCatalogBase(value);
+  const spaced = base.includes('.')
+    ? base.replaceAll(ascii ? ASCII_INITIAL_BOUNDARY_RE : INITIAL_BOUNDARY_RE, '$1 ')
+    : base;
+  return collapseSpaces(spaced, ascii);
+}
+
+/**
+ * Split a catalog search filter into distinct folded terms: whitespace separates words,
+ * unspaced initials split at the inserted boundary so `H.G.Wells` matches `"Wells, H. G."`,
+ * and dash-joined words stay together as one trimmed phrase term.
+ */
+export function foldCatalogTerms(text: string): string[] {
+  const terms = new Set<string>();
+  for (const word of text.split(/\s+/u)) {
+    if (!word) continue;
+    const { base, ascii } = foldCatalogBase(word);
+    if (!base.includes('.')) {
+      const piece = collapseSpaces(base, ascii).trim();
+      if (piece) terms.add(piece);
+      continue;
+    }
+    const boundaryRe = ascii ? ASCII_INITIAL_BOUNDARY_RE : INITIAL_BOUNDARY_RE;
+    let start = 0;
+    for (const match of base.matchAll(boundaryRe)) {
+      const end = match.index + match[0].length;
+      const piece = collapseSpaces(base.slice(start, end), ascii).trim();
+      if (piece) terms.add(piece);
+      start = end;
+    }
+    const tail = collapseSpaces(base.slice(start), ascii).trim();
+    if (tail) terms.add(tail);
+  }
+  return [...terms];
 }
 
 /** Remove reserved MARC subfields while retaining their bibliographic separators and literal dollars. */
@@ -200,7 +270,7 @@ export function normalizeTitle(value: string): string {
 
 /**
  * Strip NULs, collapse whitespace between words, and drop words the catalog fold leaves
- * nothing of, such as a lone accent; a value with no words left is unset.
+ * nothing of, such as a lone accent or dash; a value with no words left is unset.
  */
 function normalizeWords(value: string | undefined): string | undefined {
   return (
@@ -214,7 +284,7 @@ function normalizeWords(value: string | undefined): string | undefined {
 
 /** Fold a catalog phrase and collapse whitespace for literal phrase matching. */
 export function foldCatalogPhrase(value: string): string {
-  return foldCatalogText(value.replaceAll('\0', '')).replace(/\s+/gu, ' ').trim();
+  return foldCatalogText(value.replaceAll('\0', '')).trim();
 }
 
 /** Trim controlled catalog values while preserving their spelling in echoed criteria. */

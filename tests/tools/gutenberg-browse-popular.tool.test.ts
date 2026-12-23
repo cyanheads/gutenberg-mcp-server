@@ -14,9 +14,10 @@ import {
   getEnrichment,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gutenbergBrowsePopular } from '@/mcp-server/tools/definitions/gutenberg-browse-popular.tool.js';
+import { unsearchableFilter } from '@/mcp-server/tools/discovery-criteria.js';
 import type { SearchParams } from '@/services/gutendex/types.js';
 import {
   ACTIVE_MARKDOWN,
@@ -770,8 +771,9 @@ describe('gutenbergBrowsePopular — content[] reads back as structuredContent',
 
     it('holds any caller text in spans that parse back to both structured values', async () => {
       mockGutendexService.searchBooks.mockResolvedValue(matches(5, 1));
+      const searchableTopic = hostileText.filter((text) => !unsearchableFilter({ topic: text }));
       await fc.assert(
-        fc.asyncProperty(hostileText, hostileLine, async (topic, mime_type) => {
+        fc.asyncProperty(searchableTopic, hostileLine, async (topic, mime_type) => {
           const result = await runToolContract(gutenbergBrowsePopular, {
             topic,
             mime_type,

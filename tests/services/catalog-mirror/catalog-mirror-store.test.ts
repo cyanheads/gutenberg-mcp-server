@@ -30,6 +30,202 @@ function parse(id: number): Book {
 }
 
 describe('catalogStoreSpec', () => {
+  it('migrates v7 folded columns in place across batches while preserving NULL invariants and FTS', async () => {
+    const dir = mkdtempSync(join(process.env.GUTENBERG_TEST_SCRATCH ?? tmpdir(), 'gutenberg-v8-'));
+    const path = join(dir, 'v7.sqlite');
+    const v7Spec = { ...catalogStoreSpec(path), version: 7, migrations: [] };
+    const old = sqliteMirrorStore(v7Spec);
+    const richBook: Book = {
+      ...parse(84),
+      title: 'Three hundred Aesop’s fables — Moby-Dick by H.G.Wells',
+      authors: [
+        {
+          name: 'Huysmans, J.-K.',
+          birth_year: 1848,
+          death_year: 1907,
+          aliases: ['J.R.R. O’Brien-Smith', 'H.G.Wells'],
+          webpage: null,
+        },
+        {
+          name: 'Chesterton, G.K.',
+          birth_year: 1874,
+          death_year: 1936,
+          aliases: null,
+          webpage: null,
+        },
+      ],
+      subjects: ['Children’s stories -- England', 'Science-Fiction'],
+      bookshelves: ['Category: Science-Fiction & “Fantasy”'],
+      translators: [{ name: 'Scott Moncrieff, C.K.', birth_year: 1889, death_year: 1930 }],
+      alternative_titles: ['“Alice’s” Adventures — 1950–1957'],
+      contents: 'Part I — H.G.Wells’s  X-Ray\n\tStory',
+      contributors: [
+        { name: 'Wyeth, N.C.', birth_year: 1882, death_year: 1945, role: 'Illustrator' },
+      ],
+    };
+    const expectedRich = rowFromBook(richBook);
+    const uninspectedBook: Book = {
+      ...parse(84),
+      id: 502,
+      title: 'Uninspected — Title’s',
+      authors: [
+        { name: 'Wells, H.G.', birth_year: 1866, death_year: 1946, aliases: null, webpage: null },
+      ],
+      subjects: ['England -- Fiction'],
+      bookshelves: ['Science-Fiction'],
+      translators: [],
+      alternative_titles: null,
+      contents: null,
+      contributors: null,
+    };
+    const staleFold = {
+      title_folded: 'stale',
+      authors_folded: '["stale"]',
+      subjects_folded: '["stale"]',
+      bookshelves_folded: '["stale"]',
+      translators_folded: '["stale"]',
+      author_aliases_folded: '[["stale"]]',
+      alternatives_folded: '["stale"]',
+      contents_folded: 'stale',
+      contributors_folded: '["stale"]',
+    };
+    await old.applyBatch(
+      [
+        ...Array.from({ length: 501 }, (_, i) => ({
+          ...expectedRich,
+          id: i + 1,
+          ...staleFold,
+          translators_folded: i === 500 ? null : '["stale"]',
+        })),
+        {
+          ...rowFromBook(uninspectedBook),
+          ...staleFold,
+          translators_folded: null,
+          author_aliases: null,
+          author_aliases_folded: null,
+          alternative_titles: null,
+          alternatives_folded: null,
+          contents: null,
+          contents_folded: null,
+          contributors: null,
+          contributors_folded: null,
+        },
+      ],
+      [],
+    );
+    await old.writeState({
+      status: 'complete',
+      completedAt: '2026-11-01T00:00:00.000Z',
+      checkpoint: '2026-10-31T00:00:00.000Z',
+      total: 502,
+    });
+    const beforeState = await old.readState();
+    (await old.raw()).exec(
+      "CREATE TRIGGER assert_v8_folded_fts BEFORE UPDATE OF title_folded ON books BEGIN SELECT CASE WHEN EXISTS(SELECT 1 FROM sqlite_master WHERE name='books_au') THEN RAISE(ABORT, 'v8 rewrite must suspend FTS trigger') END; END;",
+    );
+    await old.close();
+
+    const store = sqliteMirrorStore(catalogStoreSpec(path));
+    try {
+      const db = await store.raw();
+      db.exec('DROP TRIGGER assert_v8_folded_fts');
+      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 8 }]);
+      expect(await store.readState()).toEqual(beforeState);
+
+      const first = db.prepare<Record<string, unknown>>('SELECT * FROM books WHERE id = 1').get();
+      expect(first).toMatchObject({
+        title_folded: expectedRich.title_folded,
+        authors_folded: expectedRich.authors_folded,
+        subjects_folded: expectedRich.subjects_folded,
+        bookshelves_folded: expectedRich.bookshelves_folded,
+        translators_folded: expectedRich.translators_folded,
+        author_aliases_folded: expectedRich.author_aliases_folded,
+        alternatives_folded: expectedRich.alternatives_folded,
+        contents_folded: expectedRich.contents_folded,
+        contributors_folded: expectedRich.contributors_folded,
+      });
+
+      const nullTranslator = db
+        .prepare<Record<string, unknown>>('SELECT * FROM books WHERE id = 501')
+        .get();
+      expect(nullTranslator).toMatchObject({
+        title_folded: expectedRich.title_folded,
+        translators_folded: null,
+        author_aliases_folded: expectedRich.author_aliases_folded,
+        alternatives_folded: expectedRich.alternatives_folded,
+        contents_folded: expectedRich.contents_folded,
+        contributors_folded: expectedRich.contributors_folded,
+      });
+
+      const uninspected = db
+        .prepare<Record<string, unknown>>('SELECT * FROM books WHERE id = 502')
+        .get();
+      const expectedUninspected = rowFromBook(uninspectedBook);
+      expect(uninspected).toMatchObject({
+        title_folded: expectedUninspected.title_folded,
+        authors_folded: expectedUninspected.authors_folded,
+        subjects_folded: expectedUninspected.subjects_folded,
+        bookshelves_folded: expectedUninspected.bookshelves_folded,
+        translators_folded: null,
+        author_aliases: null,
+        author_aliases_folded: null,
+        alternative_titles: null,
+        alternatives_folded: null,
+        contents: null,
+        contents_folded: null,
+        contributors: null,
+        contributors_folded: null,
+      });
+
+      expect((await store.integrityCheck()).ok).toBe(true);
+      await store.applyBatch([{ ...expectedRich, id: 1, title: 'Freshly Updated' }], []);
+      expect((await store.query({ match: 'Freshly', limit: 1, offset: 0 })).total).toBe(1);
+    } finally {
+      await store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rolls v8 folded writes and FTS trigger suspension back when a later batch fails', async () => {
+    const dir = mkdtempSync(
+      join(process.env.GUTENBERG_TEST_SCRATCH ?? tmpdir(), 'gutenberg-v8-rollback-'),
+    );
+    const path = join(dir, 'v7.sqlite');
+    const v7Spec = { ...catalogStoreSpec(path), version: 7, migrations: [] };
+    const old = sqliteMirrorStore(v7Spec);
+    const base = { ...rowFromBook(parse(84)), title_folded: 'stale' };
+    await old.applyBatch(
+      Array.from({ length: 501 }, (_, i) => ({
+        ...base,
+        id: i + 1,
+        contributors: i === 500 ? 'not-json' : (base.contributors ?? null),
+      })),
+      [],
+    );
+    await old.close();
+
+    const failing = sqliteMirrorStore(catalogStoreSpec(path));
+    await expect(failing.raw()).rejects.toThrow();
+    await failing.close();
+
+    const recovered = sqliteMirrorStore(v7Spec);
+    try {
+      const db = await recovered.raw();
+      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 7 }]);
+      expect(db.prepare('SELECT DISTINCT title_folded FROM books').all()).toEqual([
+        { title_folded: 'stale' },
+      ]);
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='books_au'").all(),
+      ).toHaveLength(1);
+      await recovered.applyBatch([{ ...base, id: 1, title: 'Recovered V7' }], []);
+      expect((await recovered.query({ match: 'Recovered', limit: 1, offset: 0 })).total).toBe(1);
+    } finally {
+      await recovered.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('upgrades an actual v5 row without a harvest and fills RDF metadata on a later write', async () => {
     const dir = mkdtempSync(join(process.env.GUTENBERG_TEST_SCRATCH ?? tmpdir(), 'gutenberg-v6-'));
     const path = join(dir, 'v5.sqlite');
@@ -70,7 +266,7 @@ describe('catalogStoreSpec', () => {
       const before = await old.readState();
       await old.close();
       const db = await store.raw();
-      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 7 }]);
+      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 8 }]);
       expect(await store.readState()).toEqual(before);
       expect(
         db
@@ -423,7 +619,7 @@ describe('catalogStoreSpec', () => {
               .all(),
           ).toEqual([{ translators_folded: '["grenier, edouard","maude, louise"]' }]);
           expect(await store.readState()).toEqual(before);
-          expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 7 }]);
+          expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 8 }]);
           expect((await store.integrityCheck()).ok).toBe(true);
 
           for (const translator of ['ÉDOUARD', 'louise grenier']) {
@@ -494,7 +690,7 @@ describe('catalogStoreSpec', () => {
       try {
         expect(await columnNames(store)).toContain('translators_folded');
         const db = await store.raw();
-        expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 7 }]);
+        expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 8 }]);
         expect(await updateTrigger(store)).toHaveLength(1);
         await store.applyBatch([rowFromBook(parse(1399))], []);
         const { rows } = await store.query({ limit: 1, offset: 0 });

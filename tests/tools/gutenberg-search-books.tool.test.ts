@@ -13,9 +13,10 @@ import {
   type FetchMockHarness,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gutenbergSearchBooks } from '@/mcp-server/tools/definitions/gutenberg-search-books.tool.js';
+import { unsearchableFilter } from '@/mcp-server/tools/discovery-criteria.js';
 import type { SearchParams } from '@/services/gutendex/types.js';
 import {
   ACTIVE_MARKDOWN,
@@ -794,11 +795,15 @@ describe('gutenbergSearchBooks — content[] reads back as structuredContent', (
 
     it('holds any caller text in one span that parses back to the criteria', async () => {
       mockGutendexService.searchBooks.mockResolvedValue(empty);
+      const searchableText = hostileText.filter((text) => !unsearchableFilter({ query: text }));
+      const searchableLine = hostileLine.filter(
+        (text) => !unsearchableFilter({ translator: text }),
+      );
       const input = fc.record({
-        query: hostileText,
-        topic: hostileText,
+        query: searchableText,
+        topic: searchableText,
         mime_type: hostileLine,
-        translator: hostileLine,
+        translator: searchableLine,
       });
       await fc.assert(
         fc.asyncProperty(input, async (generated) => {
@@ -1059,7 +1064,11 @@ describe('gutenbergSearchBooks — live catalog failures', () => {
     expect(result.structuredContent).toMatchObject({
       error: { data: { reason: 'page_out_of_range' } },
     });
-    expect(http.calls).toHaveLength(1);
+    // Fresh service probes page 1 once to rule out a larger native page size, with zero retries.
+    expect(http.calls.map((call) => new URL(call.request.url).searchParams.get('page'))).toEqual([
+      '6',
+      null,
+    ]);
   });
 
   it.each([

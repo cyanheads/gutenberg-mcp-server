@@ -37,6 +37,14 @@ describe('unsearchable filters', () => {
     ['an Arabic presentation form', '\u{fe70}'],
     ['several accents and spaces', ' \u{b4}\u{301} \u{a8}\n\u{323}'],
     ['a mark between NULs', '\0\u{301}\0'],
+    ['an ASCII hyphen', '-'],
+    ['double hyphens', '--'],
+    ['an en dash', '–'],
+    ['an em dash', '—'],
+    ['a minus sign', '−'],
+    ['mixed dashes and spaces', ' - — – − '],
+    ['a dash between NULs', '\0-\0'],
+    ['an accent and a dash', '\u{301}-'],
   ])('names any text filter holding only %s', (_class, value) => {
     for (const field of FOLDED_FILTERS) {
       expect(unsearchableFilter({ ids: [84], [field]: value })).toBe(field);
@@ -58,6 +66,12 @@ describe('unsearchable filters', () => {
     '!!!',
     '\u{200b}',
     '\u{5b54}\u{5b50}',
+    '-foo',
+    'foo-',
+    'x-ray',
+    '‘’',
+    '“”',
+    "'",
   ])('accepts %j in any text filter', (value) => {
     for (const field of FOLDED_FILTERS) {
       expect(unsearchableFilter({ [field]: value })).toBeUndefined();
@@ -76,7 +90,7 @@ describe('unsearchable filters', () => {
     expect(unsearchableFilter({})).toBeUndefined();
   });
 
-  it.each(['\u{301}\u{323}', '\u{b4}\n', '  \r\n'])(
+  it.each(['\u{301}\u{323}', '\u{b4}\n', '  \r\n', '---—', 'a.-'])(
     'bounds the check over a 64× span, shape %#',
     (unit) => {
       const measure = (size: number) => {
@@ -122,6 +136,22 @@ describe('shared discovery criteria', () => {
     ]) {
       expect(schema.description).toContain(`the ${position} year`);
       expect(z.toJSONSchema(schema)).toMatchObject({ type: 'integer' });
+    }
+  });
+
+  it('aligns browse topic description and unsearchable_filter contracts with mirror folding', () => {
+    for (const schema of [
+      discoveryFilters.topic,
+      gutenbergSearchBooks.input.shape.topic,
+      gutenbergBrowsePopular.input.shape.topic,
+    ]) {
+      expect(schema.description).toContain('local mirror');
+      expect(schema.description).toContain('dashes');
+      expect(schema.description).toContain('curly quotes');
+    }
+    for (const tool of [gutenbergSearchBooks, gutenbergBrowsePopular]) {
+      const entry = tool.errors?.find((item) => item.reason === 'unsearchable_filter');
+      expect(entry?.when).toContain('dashes');
     }
   });
 

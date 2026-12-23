@@ -17,13 +17,16 @@ import {
   createInMemoryStorage,
   createMockContext,
   type FetchMockHarness,
+  getEnrichment,
   type MockContextLogger,
+  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { gutenbergBrowsePopular } from '@/mcp-server/tools/definitions/gutenberg-browse-popular.tool.js';
 import { gutenbergGetBook } from '@/mcp-server/tools/definitions/gutenberg-get-book.tool.js';
 import { gutenbergSearchBooks } from '@/mcp-server/tools/definitions/gutenberg-search-books.tool.js';
 import { GutenbergTextService } from '@/services/gutenberg-text/gutenberg-text-service.js';
-import { GutendexService } from '@/services/gutendex/gutendex-service.js';
+import { GutendexService, initGutendexService } from '@/services/gutendex/gutendex-service.js';
 import type { RawBook } from '@/services/gutendex/types.js';
 import { hasPlainText } from '@/services/gutendex/types.js';
 import { stallingResponder } from '../../helpers/stalling-responder.js';
@@ -365,18 +368,46 @@ describe('GutendexService — catalog ladder', () => {
   it('keeps a page-beyond-range 404 as page_out_of_range and does not retry it', async () => {
     http.route({
       match: ANY_CATALOG_URL,
-      respond: () => Response.json({ detail: 'Invalid page.' }, { status: 404 }),
+      respond: (request) => {
+        const url = new URL(request.url);
+        if (url.searchParams.get('search') === 'warm') {
+          return Response.json({
+            count: 64,
+            next: `${CATALOG_BASE}?search=warm&page=2`,
+            previous: null,
+            results: rowsFrom(1, 32),
+          });
+        }
+        return Response.json({ detail: 'Invalid page.' }, { status: 404 });
+      },
     });
     const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
 
-    const err = (await makeService()
+    // Confirmed native page size: non-transient, one request, no page-1 probe or retries.
+    const confirmed = makeService();
+    await confirmed.searchBooks({ query: 'warm' }, ctx);
+    const afterWarm = http.calls.length;
+    const err = (await confirmed
       .searchBooks({ query: 'austen', page: 99 }, ctx)
       .catch((e: unknown) => e)) as McpError;
 
     expect(err.code).toBe(JsonRpcErrorCode.NotFound);
     expect(err.data).toMatchObject({ reason: 'page_out_of_range' });
-    // Non-transient: one request, and the deadline left the classification alone.
-    expect(http.calls).toHaveLength(1);
+    expect(http.calls.slice(afterWarm)).toHaveLength(1);
+
+    // Unconfirmed cold service: probes page 1 once (2 requests total), still no retries.
+    const beforeCold = http.calls.length;
+    const coldErr = (await makeService()
+      .searchBooks({ query: 'austen', page: 99 }, ctx)
+      .catch((e: unknown) => e)) as McpError;
+
+    expect(coldErr.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(coldErr.data).toMatchObject({ reason: 'page_out_of_range' });
+    expect(
+      http.calls
+        .slice(beforeCold)
+        .map(({ request }) => new URL(request.url).searchParams.get('page')),
+    ).toEqual(['62', null]);
   });
 
   it('answers a missing book as not_found from its RDF 404, with no retry and no Gutendex request', async () => {
@@ -587,11 +618,15 @@ describe('GutendexService — catalog ladder', () => {
     });
     http.route({ match: `${MIRROR_HOST}/cache/epub/84/pg84.txt`, respond: stallingResponder });
     const ctx = createMockContext();
-    const text = new GutenbergTextService({} as AppConfig, createInMemoryStorage(), {
-      gutendexBaseUrl: CATALOG_BASE,
-      gutenbergTextBaseUrl: MIRROR_HOST,
-      mirrorPath: ':memory:',
-    });
+    const text = new GutenbergTextService(
+      { storage: { providerType: 'in-memory' } } as AppConfig,
+      createInMemoryStorage(),
+      {
+        gutendexBaseUrl: CATALOG_BASE,
+        gutenbergTextBaseUrl: MIRROR_HOST,
+        mirrorPath: ':memory:',
+      },
+    );
     const deadlineAtMs = Date.now() + 50_000;
     const pending = makeService()
       .getBook(84, ctx, deadlineAtMs)
@@ -1567,5 +1602,503 @@ describe('GutendexService — normalizeBook fidelity', () => {
     expect(book?.editors).toEqual([]);
     expect(book?.summaries).toEqual([]);
     expect(book?.summary).toBeNull();
+  });
+});
+
+// ── Adaptive native page size for self-hosted Gutendex (#84) ─────────────────
+
+describe('GutendexService — adaptive native page size', () => {
+  let http: FetchMockHarness;
+
+  const ids = (first: number, total: number) =>
+    Array.from({ length: total }, (_, index) => first + index);
+  const requested = () =>
+    http.calls.map(({ request }) => Number(new URL(request.url).searchParams.get('page') ?? 1));
+
+  function routeCatalog(
+    pageSize: number,
+    getCatalog: () => number[],
+    options?: {
+      omitNext?: boolean;
+      override?: (page: number, request: Request) => Response | Promise<Response> | null;
+    },
+  ) {
+    http.route({
+      match: ANY_CATALOG_URL,
+      respond: async (request) => {
+        const page = Number(new URL(request.url).searchParams.get('page') ?? 1);
+        const custom = await options?.override?.(page, request);
+        if (custom) return custom;
+        const catalog = getCatalog();
+        const slice = catalog.slice((page - 1) * pageSize, page * pageSize);
+        if (page > 1 && slice.length === 0) {
+          return Response.json({ detail: 'Invalid page.' }, { status: 404 });
+        }
+        const hasNext = page * pageSize < catalog.length;
+        const nextUrl = hasNext ? `${CATALOG_BASE}?page=${page + 1}` : null;
+        return Response.json({
+          count: catalog.length,
+          ...(options?.omitNext ? {} : { next: nextUrl }),
+          results: slice.map((id) => ({ ...completeRow, id })),
+        });
+      },
+    });
+  }
+
+  beforeEach(() => {
+    http = createFetchMock();
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+    vi.useRealTimers();
+  });
+
+  it('characterizes public 32-row paging with zero extra requests on cold and warm calls', async () => {
+    const catalog = ids(1, 200);
+    routeCatalog(32, () => catalog);
+
+    const cold = makeService();
+    const coldCtx = createMockContext({ errors: gutenbergSearchBooks.errors });
+    const page5 = await cold.searchBooks({ page: 5, limit: 32 }, coldCtx);
+    expect(page5.books.map(({ id }) => id)).toEqual(ids(129, 32));
+    expect(requested()).toEqual([5]);
+
+    http.reset();
+    routeCatalog(32, () => catalog);
+    const warm = makeService();
+    const warmCtx = createMockContext({ errors: gutenbergSearchBooks.errors });
+    const p1 = await warm.searchBooks({ page: 1, limit: 20 }, warmCtx);
+    const p2 = await warm.searchBooks({ page: 2, limit: 20 }, warmCtx);
+    const p3 = await warm.searchBooks({ page: 3, limit: 20 }, warmCtx);
+    expect(p1.books.map(({ id }) => id)).toEqual(ids(1, 20));
+    expect(p2.books.map(({ id }) => id)).toEqual(ids(21, 20));
+    expect(p3.books.map(({ id }) => id)).toEqual(ids(41, 20));
+    expect(requested()).toEqual([1, 2]);
+  });
+
+  it('characterizes 32-row paging when upstream fixtures omit the next field', async () => {
+    const catalog = ids(1, 70);
+    routeCatalog(32, () => catalog, { omitNext: true });
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    const page2 = await service.searchBooks({ page: 2, limit: 20 }, ctx);
+    expect(page2.books.map(({ id }) => id)).toEqual(ids(21, 20));
+    expect(requested()).toEqual([1, 2]);
+  });
+
+  it('characterizes empty result set on page 1 and out-of-range on page 2', async () => {
+    routeCatalog(100, () => []);
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    const page1 = await service.searchBooks({ query: 'nothing' }, ctx);
+    expect(page1).toMatchObject({ books: [], totalCount: 0, hasMore: false, page: 1 });
+    await expect(service.searchBooks({ query: 'nothing', page: 2 }, ctx)).rejects.toMatchObject({
+      data: { reason: 'page_out_of_range' },
+    });
+    expect(requested()).toEqual([1]);
+  });
+
+  it('returns IDs 21-40 in one request on a 100-row catalog (#84 repro)', async () => {
+    routeCatalog(100, () => ids(1, 250));
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    const result = await service.searchBooks({ sort: 'ascending', limit: 20, page: 2 }, ctx);
+
+    expect(result.books.map(({ id }) => id)).toEqual(ids(21, 20));
+    expect(result).toMatchObject({ totalCount: 250, hasMore: true, page: 2, source: 'live' });
+    expect(requested()).toEqual([1]);
+  });
+
+  it('reuses cached page 1 across caller pages 1-5 on a 100-row catalog', async () => {
+    routeCatalog(100, () => ids(1, 250));
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    for (let page = 1; page <= 5; page++) {
+      const result = await service.searchBooks({ sort: 'ascending', limit: 20, page }, ctx);
+      expect(result.books.map(({ id }) => id)).toEqual(ids((page - 1) * 20 + 1, 20));
+      expect(result.hasMore).toBe(true);
+    }
+    expect(requested()).toEqual([1]);
+  });
+
+  it('spans native pages 1 and 2 at offset 96 (limit 32, page 4) on a 100-row catalog', async () => {
+    routeCatalog(100, () => ids(1, 250));
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    await service.searchBooks({ limit: 32, page: 1 }, ctx);
+    const page4 = await service.searchBooks({ limit: 32, page: 4 }, ctx);
+
+    expect(page4.books.map(({ id }) => id)).toEqual(ids(97, 32));
+    expect(page4).toMatchObject({ totalCount: 250, hasMore: true, page: 4 });
+    expect(requested()).toEqual([1, 2]);
+  });
+
+  it('raises the page-size bound without locking when page 1 holds all rows', async () => {
+    let catalog = ids(1, 50);
+    routeCatalog(100, () => catalog);
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    const first = await service.searchBooks({ query: 'small', limit: 20, page: 1 }, ctx);
+    const second = await service.searchBooks({ query: 'small', limit: 20, page: 2 }, ctx);
+    expect(first.books.map(({ id }) => id)).toEqual(ids(1, 20));
+    expect(second.books.map(({ id }) => id)).toEqual(ids(21, 20));
+    expect(requested()).toEqual([1]);
+
+    // The server's true PAGE_SIZE is 100, larger than the 50-row single-page query above;
+    // a cold page > 1 on a larger query must still detect the mismatch and learn 100.
+    catalog = ids(1, 250);
+    const bigger = await service.searchBooks({ query: 'large', limit: 20, page: 4 }, ctx);
+    expect(bigger.books.map(({ id }) => id)).toEqual(ids(61, 20));
+    expect(requested()).toEqual([1, 2, 1]);
+  });
+
+  it('recovers a cold oversized page > 1 via one page-1 fetch without caching the oversized page', async () => {
+    let truncatePage2 = true;
+    const catalog = ids(1, 250);
+    routeCatalog(100, () => catalog, {
+      override: (page) => {
+        if (page !== 2 || !truncatePage2) return null;
+        return Response.json({
+          count: catalog.length,
+          next: `${CATALOG_BASE}?page=3`,
+          results: catalog.slice(100, 150).map((id) => ({ ...completeRow, id })),
+        });
+      },
+    });
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    const page3 = await service.searchBooks({ limit: 20, page: 3 }, ctx);
+    expect(page3.books.map(({ id }) => id)).toEqual(ids(41, 20));
+    expect(requested()).toEqual([2, 1]);
+
+    // Truncated 50-of-100 page 2 was not cached while unconfirmed; once recovered, page 6 gets all rows.
+    truncatePage2 = false;
+    const page6 = await service.searchBooks({ limit: 20, page: 6 }, ctx);
+    expect(page6.books.map(({ id }) => id)).toEqual(ids(101, 20));
+    const page10 = await service.searchBooks({ limit: 20, page: 10 }, ctx);
+    expect(page10.books.map(({ id }) => id)).toEqual(ids(181, 20));
+    expect(requested()).toEqual([2, 1, 2]);
+  });
+
+  it('recovers a cold page > 1 whose next: null contradicts the assumed page size', async () => {
+    routeCatalog(100, () => ids(1, 132));
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    const page2 = await service.searchBooks({ limit: 32, page: 2 }, ctx);
+
+    expect(page2.books.map(({ id }) => id)).toEqual(ids(33, 32));
+    expect(page2).toMatchObject({ totalCount: 132, hasMore: true, page: 2 });
+    expect(requested()).toEqual([2, 1]);
+  });
+
+  it('recovers an unconfirmed 404 Invalid page when all rows sit on page 1', async () => {
+    routeCatalog(100, () => ids(1, 100));
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    const page2 = await service.searchBooks({ limit: 32, page: 2 }, ctx);
+
+    expect(page2.books.map(({ id }) => id)).toEqual(ids(33, 32));
+    expect(page2).toMatchObject({ totalCount: 100, hasMore: true, page: 2 });
+    expect(requested()).toEqual([2, 1]);
+  });
+
+  it('recovers an unconfirmed 404 when the corrected offset spans later native pages', async () => {
+    routeCatalog(100, () => ids(1, 250));
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    const page7 = await service.searchBooks({ limit: 32, page: 7 }, ctx);
+
+    expect(page7.books.map(({ id }) => id)).toEqual(ids(193, 32));
+    expect(page7).toMatchObject({ totalCount: 250, hasMore: true, page: 7 });
+    expect(requested()).toEqual([7, 1, 2, 3]);
+  });
+
+  it('reuses the already-fetched native page when cold recovery resolves to the same page number', async () => {
+    routeCatalog(40, () => ids(1, 100));
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    // offset = 40 -> initial floor(40/32)+1 = 2, corrected floor(40/40)+1 = 2.
+    const page3 = await service.searchBooks({ limit: 20, page: 3 }, ctx);
+
+    expect(page3.books.map(({ id }) => id)).toEqual(ids(41, 20));
+    expect(requested()).toEqual([2, 1]);
+  });
+
+  it('distinguishes unconfirmed vs confirmed truly out-of-range pages', async () => {
+    routeCatalog(100, () => ids(1, 100));
+    const unconfirmed = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    await expect(unconfirmed.searchBooks({ page: 99, limit: 20 }, ctx)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'page_out_of_range' },
+    });
+    expect(requested()).toEqual([62, 1]);
+
+    // Confirmed 100-row service skips the page-1 probe on a truly out-of-range 404.
+    http.reset();
+    routeCatalog(100, () => ids(1, 250));
+    const confirmed = makeService();
+    const ctx2 = createMockContext({ errors: gutenbergSearchBooks.errors });
+    await confirmed.searchBooks({ page: 1, limit: 20 }, ctx2);
+    await expect(confirmed.searchBooks({ page: 99, limit: 20 }, ctx2)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'page_out_of_range' },
+    });
+    expect(requested()).toEqual([1, 20]);
+  });
+
+  it('keeps cold page-1 recovery inside the single 15-second catalog budget', async () => {
+    vi.useFakeTimers();
+    routeCatalog(100, () => ids(1, 100), {
+      override: (page, request) => {
+        if (page === 2) {
+          return new Promise((resolve) =>
+            setTimeout(
+              () => resolve(Response.json({ detail: 'Invalid page.' }, { status: 404 })),
+              10_000,
+            ),
+          );
+        }
+        return stallingResponder(request);
+      },
+    });
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    let settled = false;
+    const pending = makeService()
+      .searchBooks({ limit: 32, page: 2 }, ctx)
+      .catch((error: unknown) => error)
+      .finally(() => {
+        settled = true;
+      });
+    await vi.advanceTimersByTimeAsync(14_900);
+    expect(settled).toBe(false);
+    expect(requested()).toEqual([2, 1]);
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(await pending).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'catalog_unavailable' },
+    });
+  });
+
+  it('does not cache a truncated 50-of-100 page 2 on a confirmed 100-row catalog', async () => {
+    const catalog = ids(1, 250);
+    let held = 50;
+    routeCatalog(100, () => catalog, {
+      override: (page) =>
+        page === 2
+          ? Response.json({
+              count: catalog.length,
+              next: `${CATALOG_BASE}?page=3`,
+              results: catalog.slice(100, 100 + held).map((id) => ({ ...completeRow, id })),
+            })
+          : null,
+    });
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    await service.searchBooks({ limit: 20, page: 1 }, ctx);
+    const partial = await service.searchBooks({ limit: 20, page: 6 }, ctx);
+    expect(partial.books.map(({ id }) => id)).toEqual(ids(101, 20));
+    await expect(service.searchBooks({ limit: 20, page: 8 }, ctx)).rejects.toMatchObject({
+      data: { reason: 'catalog_unavailable' },
+    });
+    expect(requested()).toEqual([1, 2, 2]);
+
+    held = 100;
+    const recovered = await service.searchBooks({ limit: 20, page: 8 }, ctx);
+    const cached = await service.searchBooks({ limit: 20, page: 9 }, ctx);
+    expect(recovered.books.map(({ id }) => id)).toEqual(ids(141, 20));
+    expect(cached.books.map(({ id }) => id)).toEqual(ids(161, 20));
+    expect(requested()).toEqual([1, 2, 2, 2]);
+  });
+
+  it('does not downgrade confirmed nativePageSize on a later truncated page 1', async () => {
+    const catalog = ids(1, 250);
+    let truncateOther = true;
+    routeCatalog(100, () => catalog, {
+      override: (_page, request) => {
+        if (!truncateOther || new URL(request.url).searchParams.get('search') !== 'short') {
+          return null;
+        }
+        return Response.json({
+          count: catalog.length,
+          next: `${CATALOG_BASE}?search=short&page=2`,
+          results: catalog.slice(0, 50).map((id) => ({ ...completeRow, id })),
+        });
+      },
+    });
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    await service.searchBooks({ query: 'warm', limit: 20, page: 1 }, ctx);
+    await expect(
+      service.searchBooks({ query: 'short', limit: 20, page: 3 }, ctx),
+    ).rejects.toMatchObject({ data: { reason: 'catalog_unavailable' } });
+    // Truncated 50-of-100 page 1 was not cached, and nativePageSize remained 100.
+    truncateOther = false;
+    const recovered = await service.searchBooks({ query: 'short', limit: 20, page: 3 }, ctx);
+    expect(recovered.books.map(({ id }) => id)).toEqual(ids(41, 20));
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('neither locks nativePageSize nor caches a page 1 whose next: null contradicts its count', async () => {
+    const catalog = ids(1, 250);
+    let broken = true;
+    routeCatalog(100, () => catalog, {
+      override: (page) =>
+        broken && page === 1
+          ? Response.json({
+              count: catalog.length,
+              next: null,
+              results: catalog.slice(0, 50).map((id) => ({ ...completeRow, id })),
+            })
+          : null,
+    });
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    const first = await service.searchBooks({ limit: 20, page: 1 }, ctx);
+    expect(first.books.map(({ id }) => id)).toEqual(ids(1, 20));
+    expect(requested()).toEqual([1]);
+
+    // The contradictory page 1 was not cached and did not lock nativePageSize to 50.
+    broken = false;
+    const page4 = await service.searchBooks({ limit: 20, page: 4 }, ctx);
+    expect(page4.books.map(({ id }) => id)).toEqual(ids(61, 20));
+    expect(requested()).toEqual([1, 2, 1]);
+  });
+
+  it('refetches both native pages past cache when a 100-row boundary pair disagrees (#73)', async () => {
+    let catalog = ids(1, 200);
+    routeCatalog(100, () => catalog);
+    const service = makeService();
+    const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
+
+    await service.searchBooks({ limit: 20, page: 1 }, ctx);
+    catalog = [900, ...ids(1, 200)];
+
+    const page4 = await service.searchBooks({ limit: 32, page: 4 }, ctx);
+    expect(page4.books.map(({ id }) => id)).toEqual(ids(96, 32));
+    expect(page4).toMatchObject({ totalCount: 201, hasMore: true, page: 4 });
+    expect(requested()).toEqual([1, 2, 1, 2]);
+  });
+
+  it('warms nativePageSize and page-1 cache from gutenberg_browse_popular for search continuation', async () => {
+    routeCatalog(100, () => ids(1, 250));
+    initGutendexService({} as AppConfig, createInMemoryStorage(), {
+      gutendexBaseUrl: CATALOG_BASE,
+      gutenbergTextBaseUrl: MIRROR_HOST,
+      mirrorPath: ':memory:',
+    });
+    const ctx = createMockContext({ errors: gutenbergBrowsePopular.errors });
+
+    const browseOutput = await gutenbergBrowsePopular.handler(
+      gutenbergBrowsePopular.input.parse({ limit: 20 }),
+      ctx,
+    );
+    expect(browseOutput.books.map(({ id }) => id)).toEqual(ids(1, 20));
+    const browseFormatted = gutenbergBrowsePopular.format!(browseOutput)
+      .map((block) => ('text' in block ? block.text : ''))
+      .join('\n');
+    expect(browseFormatted).toContain('**[1]**');
+    expect(browseFormatted).toContain('**[20]**');
+    const continuation = getEnrichment(ctx).continuation as {
+      tool: string;
+      arguments: Record<string, unknown>;
+    };
+    expect(continuation).toEqual({
+      tool: 'gutenberg_search_books',
+      arguments: { sort: 'popular', page: 2, limit: 20 },
+    });
+
+    // Continuation reuses both the warmed nativePageSize (100) and cached page 1: 0 extra HTTP calls.
+    const searchOutput = await gutenbergSearchBooks.handler(
+      gutenbergSearchBooks.input.parse(continuation.arguments),
+      ctx as unknown as Parameters<typeof gutenbergSearchBooks.handler>[1],
+    );
+    expect(searchOutput.books.map(({ id }) => id)).toEqual(ids(21, 20));
+    const searchFormatted = gutenbergSearchBooks.format!(searchOutput)
+      .map((block) => ('text' in block ? block.text : ''))
+      .join('\n');
+    expect(searchFormatted).toContain('**[21]**');
+    expect(searchFormatted).toContain('**[40]**');
+    expect(requested()).toEqual([1]);
+  });
+
+  it('exposes 100-row paging, cap, empty result, out-of-range recovery, and invalid input on both tool surfaces', async () => {
+    let catalog = ids(1, 250);
+    routeCatalog(100, () => catalog);
+    initGutendexService({} as AppConfig, createInMemoryStorage(), {
+      gutendexBaseUrl: CATALOG_BASE,
+      gutenbergTextBaseUrl: MIRROR_HOST,
+      mirrorPath: ':memory:',
+    });
+    const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+      result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+
+    const browse = await runToolContract(gutenbergBrowsePopular, { limit: 20 });
+    expect(browse.isError).toBeFalsy();
+    const browseData = browse.structuredContent as {
+      books: { id: number }[];
+      continuation: { tool: string; arguments: Record<string, unknown> };
+    };
+    expect(browseData.books.map(({ id }) => id)).toEqual(ids(1, 20));
+    expect(textOf(browse)).toContain('Continue with gutenberg_search_books');
+
+    const continued = await runToolContract(
+      gutenbergSearchBooks,
+      browseData.continuation.arguments,
+    );
+    expect(continued.isError).toBeFalsy();
+    expect(
+      (continued.structuredContent as { books: { id: number }[] }).books.map(({ id }) => id),
+    ).toEqual(ids(21, 20));
+    expect(textOf(continued)).toContain('**[21]**');
+    expect(textOf(continued)).toContain('**[40]**');
+
+    const capped = await runToolContract(gutenbergSearchBooks, { limit: 100, page: 2 });
+    expect(capped.structuredContent).toMatchObject({
+      requestedLimit: 100,
+      appliedLimit: 32,
+      page: 2,
+    });
+    expect(
+      (capped.structuredContent as { books: { id: number }[] }).books.map(({ id }) => id),
+    ).toEqual(ids(33, 32));
+    expect(textOf(capped)).toContain('Requested limit: 100 | Applied limit: 32');
+
+    const beyond = await runToolContract(gutenbergSearchBooks, { page: 99, limit: 20 });
+    expect(beyond.isError).toBe(true);
+    expect(beyond.structuredContent).toMatchObject({
+      error: { data: { reason: 'page_out_of_range' } },
+    });
+    expect(textOf(beyond)).toContain('Page 99 is beyond');
+    expect(textOf(beyond)).toContain('page_out_of_range');
+
+    const invalid = await runToolContract(gutenbergSearchBooks, { limit: 0 });
+    expect(invalid.isError).toBe(true);
+    expect(invalid.structuredContent).toMatchObject({ error: { code: -32602 } });
+
+    catalog = [];
+    const empty = await runToolContract(gutenbergSearchBooks, { query: 'nothing' });
+    expect(empty.isError).toBeFalsy();
+    expect(empty.structuredContent).toMatchObject({ books: [], totalCount: 0, hasMore: false });
+    expect(textOf(empty)).toContain('**0 books found**');
   });
 });

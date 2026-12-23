@@ -580,6 +580,246 @@ describe('complete mirror discovery', () => {
     expect((await mirror.searchBooks({ query: 'elephant', page: 5 })).books).toEqual([]);
   });
 
+  it('matches straight and curly quotes identically across all six folded filters on search and browse', async () => {
+    await seed([
+      fixture(71, {
+        title: 'Three hundred Aesop’s “Fables”',
+        authors: [
+          {
+            ...person("O'Brien, Patrick", 1914, 2000),
+            aliases: ['“O’Brien”, P.'],
+          },
+        ],
+        translators: [person('D’Arcy, “Anne”', null, null)],
+        contributors: [{ ...person("L'Estrange, Roger", null, null), role: 'Editor' }],
+        alternative_titles: ["Alice's “Wonderland”"],
+        contents: 'I. “Aesop’s” Lion — II. Fox’s Tale',
+        subjects: ["Children's stories", '“Fables”'],
+        bookshelves: ['Children’s “Classics”'],
+      }),
+      fixture(72, {
+        title: '«Educação» 5′ ʻAbdu',
+        authors: [],
+        subjects: ['«Educação»'],
+        bookshelves: [],
+      }),
+    ]);
+
+    const searchPairs: [keyof SearchParams, string, string][] = [
+      ['query', 'aesop\'s "fables"', 'aesop’s “fables”'],
+      ['query', 'alice\'s "wonderland"', 'alice’s “wonderland”'],
+      ['author', "o'brien", 'o’brien'],
+      ['author', '"o\'brien"', '“o’brien”'],
+      ['contributor', "l'estrange", 'l’estrange'],
+      ['contents', '"aesop\'s" lion', '“aesop’s” lion'],
+      ['translator', 'd\'arcy "anne"', 'd’arcy “anne”'],
+      ['topic', "children's stories", 'children’s stories'],
+      ['topic', 'children\'s "classics"', 'children’s “classics”'],
+    ];
+    for (const [field, straight, curly] of searchPairs) {
+      const a = await runToolContract(gutenbergSearchBooks, { [field]: straight, ids: [71, 72] });
+      const b = await runToolContract(gutenbergSearchBooks, { [field]: curly, ids: [71, 72] });
+      expect(a.isError).toBeFalsy();
+      expect(b.isError).toBeFalsy();
+      expect(bookIds(a)).toEqual([71]);
+      expect(bookIds(b)).toEqual([71]);
+      expect((a.structuredContent as { totalCount: number }).totalCount).toBe(1);
+      expect((b.structuredContent as { totalCount: number }).totalCount).toBe(1);
+      expect(contentText(a)).toContain('Three hundred Aesop’s “Fables”');
+      expect(contentText(b)).toContain('Three hundred Aesop’s “Fables”');
+    }
+
+    const browseStraight = await runToolContract(gutenbergBrowsePopular, {
+      topic: "children's stories",
+    });
+    const browseCurly = await runToolContract(gutenbergBrowsePopular, {
+      topic: 'children’s stories',
+    });
+    expect(bookIds(browseStraight)).toEqual([71]);
+    expect(bookIds(browseCurly)).toEqual([71]);
+    expect(contentText(browseStraight)).toContain('Three hundred Aesop’s “Fables”');
+    expect(contentText(browseCurly)).toContain('Three hundred Aesop’s “Fables”');
+
+    // Guillemets, primes, and Hawaiian okina stay literal.
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: '«educacao»', ids: [72] })),
+    ).toEqual([72]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: '"educacao"', ids: [72] })),
+    ).toEqual([]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: '5′', ids: [72] })),
+    ).toEqual([72]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: "5'", ids: [72] })),
+    ).toEqual([]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: 'ʻabdu', ids: [72] })),
+    ).toEqual([72]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: "'abdu", ids: [72] })),
+    ).toEqual([]);
+  });
+
+  it('matches unspaced initials, hyphenated terms, dashes, and combined forms across mirror filters', async () => {
+    await seed([
+      fixture(71, {
+        title: 'The War of the Worlds',
+        authors: [person('Wells, H. G.', 1866, 1946)],
+        subjects: ['Science fiction'],
+        bookshelves: ['Category: Science-Fiction & Fantasy'],
+      }),
+      fixture(72, {
+        title: 'Orthodoxy',
+        authors: [person('Chesterton, G. K.', 1874, 1936)],
+        contributors: [{ ...person('Wyeth, N. C.', 1882, 1945), role: 'Illustrator' }],
+        translators: [person('Scott Moncrieff, C. K.', 1889, 1930)],
+      }),
+      fixture(73, {
+        title: 'Against the Grain',
+        authors: [
+          person('Huysmans, J.-K.', 1848, 1907),
+          person('Tolkien, J. R. R.', 1892, 1973),
+          person('Hoffmann, E. T. A.', 1776, 1822),
+          person('Пушкин, А. С.', 1799, 1837),
+          person('Zola, É. Z.', 1840, 1902),
+          person("Smith, D'A. B.", null, null),
+        ],
+        subjects: ['England -- Fiction'],
+      }),
+      fixture(74, {
+        title: 'Moby-Dick; or, The Whale',
+        authors: [person("O'Brien-Smith, Pat", null, null)],
+        subjects: ['Science-Fiction'],
+        bookshelves: ['Adventure'],
+      }),
+      fixture(75, {
+        title: 'Moby Dick — Twenty Thousand Leagues',
+        authors: [person('Mr. Smith, Ph. D. St. John', null, null)],
+        contents: 'Chapter 1 — É. Z.-Test\nChapter 2 — Foo',
+        subjects: ['England Fiction', 'Mr.Smith'],
+        bookshelves: ['X-ray'],
+      }),
+      fixture(76, {
+        title: 'Max and Ray',
+        authors: [person('Max, Ray', null, null)],
+        subjects: ['Max and Ray'],
+        bookshelves: [],
+      }),
+    ]);
+
+    const ids = [71, 72, 73, 74, 75, 76];
+
+    for (const form of ['H.G. Wells', 'H. G. Wells', 'H.G.Wells']) {
+      expect(bookIds(await runToolContract(gutenbergSearchBooks, { author: form, ids }))).toEqual([
+        71,
+      ]);
+      expect(bookIds(await runToolContract(gutenbergSearchBooks, { query: form, ids }))).toEqual([
+        71,
+      ]);
+    }
+    for (const form of ['G.K. Chesterton', 'G. K. Chesterton', 'G.K.Chesterton']) {
+      expect(bookIds(await runToolContract(gutenbergSearchBooks, { author: form, ids }))).toEqual([
+        72,
+      ]);
+    }
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { contributor: 'N.C. Wyeth', ids })),
+    ).toEqual([72]);
+    expect(
+      bookIds(
+        await runToolContract(gutenbergSearchBooks, { translator: 'C.K. Scott Moncrieff', ids }),
+      ),
+    ).toEqual([72]);
+    for (const form of [
+      'J.-K. Huysmans',
+      'J.K. Huysmans',
+      'J. K. Huysmans',
+      'J.-K.Huysmans',
+      'J.R.R. Tolkien',
+      'E.T.A. Hoffmann',
+      'А.С. Пушкин',
+      'É.Z. Zola',
+      'E\u0301.Z. Zola',
+      "d'a.b. smith",
+    ]) {
+      expect(bookIds(await runToolContract(gutenbergSearchBooks, { author: form, ids }))).toEqual([
+        73,
+      ]);
+    }
+
+    // Non-split controls stay unsplit on both query and stored sides.
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { author: 'Mr.Smith', ids })),
+    ).toEqual([]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { author: 'Mr. Smith', ids })),
+    ).toEqual([75]);
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, { author: 'Ph.D.', ids }))).toEqual(
+      [],
+    );
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { author: 'St.John', ids })),
+    ).toEqual([]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { topic: 'Mr.Smith', ids })),
+    ).toEqual([75]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { topic: 'Mr. Smith', ids })),
+    ).toEqual([]);
+
+    // Hyphens, dashes, combined curly+hyphen, leading/trailing dashes, and phrase-preserving x-ray.
+    for (const q of ['moby-dick', 'moby dick']) {
+      expect(bookIds(await runToolContract(gutenbergSearchBooks, { query: q, ids }))).toEqual([
+        74, 75,
+      ]);
+    }
+    expect(
+      bookIds(
+        await runToolContract(gutenbergSearchBooks, { query: 'twenty-thousand leagues', ids }),
+      ),
+    ).toEqual([75]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { author: 'o’brien-smith', ids })),
+    ).toEqual([74]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: 'moby -- dick', ids })),
+    ).toEqual([74, 75]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: 'moby - dick', ids })),
+    ).toEqual([74, 75]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { contents: 'é.z.-test', ids })),
+    ).toEqual([75]);
+    for (const q of ['-moby', 'moby-']) {
+      expect(bookIds(await runToolContract(gutenbergSearchBooks, { query: q, ids }))).toEqual([
+        74, 75,
+      ]);
+    }
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, { query: 'x-ray', ids }))).toEqual(
+      [],
+    );
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, { topic: 'x-ray', ids }))).toEqual([
+      75,
+    ]);
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, { topic: 'x ray', ids }))).toEqual([
+      75,
+    ]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { topic: 'England -- Fiction', ids })),
+    ).toEqual([73, 75]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { topic: 'England Fiction', ids })),
+    ).toEqual([73, 75]);
+    for (const topic of ['science-fiction', 'science fiction']) {
+      const searchRes = await runToolContract(gutenbergSearchBooks, { topic, ids });
+      const browseRes = await runToolContract(gutenbergBrowsePopular, { topic });
+      expect(bookIds(searchRes)).toEqual([71, 74]);
+      expect(bookIds(browseRes)).toEqual([71, 74]);
+      expect(contentText(browseRes)).toContain('The War of the Worlds');
+    }
+  });
+
   it.each(['ready', 'cold'])(
     'refuses a text filter that folds to nothing before reading a %s mirror or the live catalog',
     async (state) => {
@@ -599,7 +839,7 @@ describe('complete mirror discovery', () => {
       for (const [tool, field] of calls) {
         const hint = tool.errors?.find((entry) => entry.reason === 'unsearchable_filter')?.recovery;
         expect(hint).toEqual(expect.any(String));
-        for (const value of ['\u{301}', '\u{b4}', '\u{a8}']) {
+        for (const value of ['\u{301}', '\u{b4}', '\u{a8}', '-', '--', '–', '—', '−', ' - — ']) {
           const result = await runToolContract(tool, { [field]: value, limit: 1 });
           expect(result.isError).toBe(true);
           expect(result.structuredContent).toMatchObject({
@@ -610,6 +850,7 @@ describe('complete mirror discovery', () => {
             },
           });
           const { text } = readBack(contentText(result));
+          expect(text).toContain('only accents, marks, or dashes');
           expect(text).toContain(`Recovery: ${hint}`);
           expect(text).toContain('(reason unsearchable_filter)');
           expect(contentText(result)).not.toContain('criteria');
@@ -652,12 +893,14 @@ describe('complete mirror discovery', () => {
     vi.spyOn(mirror, 'ready').mockResolvedValue(false);
     answerLive([liveRecord]);
     const result = await runToolContract(gutenbergSearchBooks, {
-      query: '\u{b4} a tale \u{301} of two \u{a8}',
+      query: '\u{b4} H.G.Wells - a \u{301} tale — two \u{a8}',
     });
     expect(result.structuredContent).toMatchObject({
-      effectiveCriteria: { query: 'a tale of two' },
+      effectiveCriteria: { query: 'H.G.Wells a tale two' },
     });
-    expect(new URL(http.calls[0]!.request.url).searchParams.get('search')).toBe('a tale of two');
+    expect(new URL(http.calls[0]!.request.url).searchParams.get('search')).toBe(
+      'H.G.Wells a tale two',
+    );
   });
 
   it.each(['%', '_', '!!!', '\u{200b}', '\u{c9}l\u{e9}phant'])(
@@ -675,9 +918,9 @@ describe('complete mirror discovery', () => {
   it('lets an empty ID selection win over a filter that folds to nothing', async () => {
     const result = await runToolContract(gutenbergSearchBooks, {
       ids: [],
-      query: '\u{301}',
+      query: '-',
       author: '\u{b4}',
-      topic: '\u{a8}',
+      topic: '—',
       translator: '\u{301}',
     });
     expect(result.isError).toBeFalsy();

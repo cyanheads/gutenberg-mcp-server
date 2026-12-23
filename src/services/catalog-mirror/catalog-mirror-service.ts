@@ -35,6 +35,7 @@ import {
   type Book,
   discoveryWindow,
   foldCatalogPhrase,
+  foldCatalogTerms,
   foldCatalogText,
   normalizeSearchParams,
   type SearchParams,
@@ -108,7 +109,7 @@ function resumePosition(cursor: string | undefined, identity: string | undefined
 
 /** Encode distinct literal search terms for SQLite's json_each. */
 function foldedTerms(text: string): string {
-  return JSON.stringify([...new Set(foldCatalogText(text).split(' '))]);
+  return JSON.stringify(foldCatalogTerms(text));
 }
 
 export class CatalogMirrorService {
@@ -289,7 +290,7 @@ export class CatalogMirrorService {
       predicates.push(
         '(EXISTS (SELECT 1 FROM json_each(subjects_folded) WHERE instr(value, ?) > 0) OR EXISTS (SELECT 1 FROM json_each(bookshelves_folded) WHERE instr(value, ?) > 0))',
       );
-      /** A lone accent beside a word folds to spaces, which no heading starts or ends with. */
+      /** A lone accent or dash beside a word folds to spaces, which no heading starts or ends with. */
       const topic = foldCatalogText(params.topic).trim();
       values.push(topic, topic);
     }

@@ -76,12 +76,40 @@ function isInvalidPageResponse(data: unknown): boolean {
 }
 
 /**
- * Whether a native page holds every row its count implies. A page with more rows than
- * the native size comes from a self-hosted catalog with larger pages, and counts as whole.
+ * Whether a native page holds every row its count implies at `nativePageSize`.
+ * Before the server's page size is confirmed, an oversized `page > 1` stays uncached
+ * because it may still be truncated against a larger true page size. An explicit
+ * `next: null` while rows remain past this page also contradicts completeness.
  */
-function isWholePage({ count, results }: RawBooksPage, pageNumber: number): boolean {
-  const rowsBefore = (pageNumber - 1) * MAX_DISCOVERY_LIMIT;
-  return results.length >= Math.min(MAX_DISCOVERY_LIMIT, count - rowsBefore);
+function isWholePage(
+  { count, next, results }: RawBooksPage,
+  pageNumber: number,
+  nativePageSize: number,
+  confirmed: boolean,
+): boolean {
+  const rowsBefore = (pageNumber - 1) * nativePageSize;
+  const remaining = Math.max(0, count - rowsBefore);
+  if (pageNumber > 1 && !confirmed && results.length > nativePageSize) return false;
+  if (next === null && results.length < remaining) return false;
+  return results.length >= Math.min(nativePageSize, remaining);
+}
+
+/**
+ * Whether a cold `page > 1` response contradicts the unconfirmed `assumedPageSize`:
+ * either it holds more rows than assumed, or `next: null` ends the result set before
+ * the rows this page and earlier assumed pages would account for.
+ */
+function isUnconfirmedPageMismatch(
+  { count, next, results }: RawBooksPage,
+  pageNumber: number,
+  assumedPageSize: number,
+): boolean {
+  const rowsBefore = (pageNumber - 1) * assumedPageSize;
+  return results.length > assumedPageSize || (next === null && results.length < count - rowsBefore);
+}
+
+function isPageOutOfRange(error: unknown): boolean {
+  return error instanceof McpError && error.data?.reason === 'page_out_of_range';
 }
 
 /**
@@ -264,6 +292,7 @@ async function readWindow(
   ctx: Context,
   first: RawBooksPage,
   loadNext: () => Promise<RawBooksPage>,
+  nativePageSize: number,
 ): Promise<{ count: number; records: RawBook[] } | undefined> {
   const { appliedLimit, offset } = discoveryWindow(params);
   const { count } = first;
@@ -272,9 +301,9 @@ async function readWindow(
       reason: 'page_out_of_range',
     });
   }
-  const start = offset % MAX_DISCOVERY_LIMIT;
+  const start = offset % nativePageSize;
   const expected = Math.min(appliedLimit, count - offset);
-  const fromFirst = Math.min(expected, MAX_DISCOVERY_LIMIT - start);
+  const fromFirst = Math.min(expected, nativePageSize - start);
   const records = first.results.slice(start, start + fromFirst);
   if (records.length < fromFirst) {
     throw serviceUnavailable('The Project Gutenberg catalog returned an incomplete page.', {
@@ -286,8 +315,7 @@ async function readWindow(
   if (needed === 0) return { count, records };
 
   const next = await loadNext().catch((error: unknown) => {
-    const outOfRange = error instanceof McpError && error.data?.reason === 'page_out_of_range';
-    if (outOfRange && !ctx.signal.aborted) return null;
+    if (isPageOutOfRange(error) && !ctx.signal.aborted) return null;
     throw error;
   });
   if (next?.count !== count || next.results.length < needed) return undefined;
@@ -298,6 +326,9 @@ export class GutendexService {
   private readonly baseUrl: string;
   /** Content mirror root, without a trailing slash; per-book RDF records live under it. */
   private readonly contentBaseUrl: string;
+  /** Learned native Gutendex page size (>= 32); confirmed once a full page 1 is observed. */
+  private nativePageSize = MAX_DISCOVERY_LIMIT;
+  private nativePageSizeConfirmed = false;
 
   constructor(_config: AppConfig, _storage: StorageService, serverConfig: ServerConfig) {
     // Ensure trailing slash
@@ -336,6 +367,31 @@ export class GutendexService {
   }
 
   /**
+   * Learn the server's native page size from page 1. A full page 1 (more rows follow)
+   * confirms the page size; a single-page result larger than the current bound raises it
+   * without locking, since the server's true PAGE_SIZE may be larger still.
+   */
+  private observeFirstPage(page: RawBooksPage): void {
+    const held = page.results.length;
+    if (held < MAX_DISCOVERY_LIMIT) return;
+    if (page.next === null && held < page.count) return;
+    if (held < page.count || page.next != null) {
+      if (
+        held > this.nativePageSize ||
+        (!this.nativePageSizeConfirmed && held >= this.nativePageSize)
+      ) {
+        this.nativePageSize = held;
+        this.nativePageSizeConfirmed = true;
+      }
+      return;
+    }
+    if (held > this.nativePageSize) {
+      this.nativePageSize = held;
+      this.nativePageSizeConfirmed = false;
+    }
+  }
+
+  /**
    * Fetch and validate one native Gutendex page, with cache. A short page is returned
    * uncached, and a refetch replaces the cached page instead of reading it.
    */
@@ -345,6 +401,7 @@ export class GutendexService {
     deadlineAtMs: number,
     refetch: boolean,
   ): Promise<RawBooksPage> {
+    const pageNumber = params.page ?? 1;
     const url = this.buildSearchUrl(params);
     /** v2 entries are whole, validated pages; earlier entries were stored unchecked. */
     const cacheKey = urlCacheKey('gutendex/page/v2/', url);
@@ -352,6 +409,7 @@ export class GutendexService {
     const cached = refetch ? null : await ctx.state.get<RawBooksPage>(cacheKey);
     ctx.signal.throwIfAborted();
     if (cached) {
+      if (pageNumber === 1) this.observeFirstPage(cached);
       /**
        * `ctx.log` is a dual sink — every call also leaves as
        * `notifications/message`, so the payload is client-visible. The request
@@ -385,7 +443,8 @@ export class GutendexService {
       deadlineAtMs - Date.now(),
     );
 
-    if (isWholePage(page, params.page ?? 1))
+    if (pageNumber === 1) this.observeFirstPage(page);
+    if (isWholePage(page, pageNumber, this.nativePageSize, this.nativePageSizeConfirmed))
       await bestEffortCache(ctx, cacheKey, page, CATALOG_TTL_SECONDS);
     return page;
   }
@@ -446,12 +505,62 @@ export class GutendexService {
         ...ctx.recoveryFor('filter_requires_mirror'),
       });
     }
-    const nativePage = Math.floor(offset / MAX_DISCOVERY_LIMIT) + 1;
     const deadlineAtMs = Date.now() + CATALOG_BUDGET_MS;
     const fetchNative = (page: number, refetch = false) =>
       this.fetchPage({ ...params, page }, ctx, deadlineAtMs, refetch);
-    let live = await readWindow(params, ctx, await fetchNative(nativePage), () =>
-      fetchNative(nativePage + 1),
+
+    let assumedPageSize = this.nativePageSize;
+    let nativePage = Math.floor(offset / assumedPageSize) + 1;
+    let first: RawBooksPage | undefined;
+    try {
+      first = await fetchNative(nativePage);
+    } catch (error: unknown) {
+      if (
+        nativePage === 1 ||
+        this.nativePageSizeConfirmed ||
+        ctx.signal.aborted ||
+        !isPageOutOfRange(error)
+      ) {
+        throw error;
+      }
+    }
+
+    if (
+      first === undefined ||
+      (nativePage > 1 &&
+        !this.nativePageSizeConfirmed &&
+        isUnconfirmedPageMismatch(first, nativePage, assumedPageSize))
+    ) {
+      /**
+       * On a cold `page > 1` whose response contradicts the unconfirmed page-size
+       * assumption (oversized, early `next: null`, or `404 Invalid page.`), probe page 1
+       * once inside the same catalog budget to learn the true page size and re-resolve.
+       */
+      const page1 = await fetchNative(1);
+      if (offset > 0 && offset >= page1.count) {
+        throw notFound('The requested page is beyond the available result range.', {
+          reason: 'page_out_of_range',
+        });
+      }
+      const resolvedPageSize = Math.max(this.nativePageSize, page1.results.length);
+      const correctedPage = Math.floor(offset / resolvedPageSize) + 1;
+      if (correctedPage === 1) {
+        first = page1;
+      } else if (first === undefined || correctedPage !== nativePage) {
+        first = await fetchNative(correctedPage);
+      }
+      nativePage = correctedPage;
+      assumedPageSize = resolvedPageSize;
+    }
+
+    const effectivePageSize =
+      nativePage === 1 ? Math.max(this.nativePageSize, first.results.length) : assumedPageSize;
+    let live = await readWindow(
+      params,
+      ctx,
+      first,
+      () => fetchNative(nativePage + 1),
+      effectivePageSize,
     );
     if (live === undefined) {
       /**
@@ -460,11 +569,22 @@ export class GutendexService {
        * allowance where two would not. Waiting for both leaves no request running behind
        * a failure.
        */
-      const [first, next] = await Promise.allSettled([
+      const [refetchedFirst, refetchedNext] = await Promise.allSettled([
         fetchNative(nativePage, true),
         fetchNative(nativePage + 1, true),
       ]);
-      live = await readWindow(params, ctx, settledValue(first), async () => settledValue(next));
+      const freshFirst = settledValue(refetchedFirst);
+      const refetchPageSize =
+        nativePage === 1
+          ? Math.max(this.nativePageSize, freshFirst.results.length)
+          : effectivePageSize;
+      live = await readWindow(
+        params,
+        ctx,
+        freshFirst,
+        async () => settledValue(refetchedNext),
+        refetchPageSize,
+      );
     }
     if (live === undefined) {
       throw serviceUnavailable('The Project Gutenberg catalog changed between pages.', {

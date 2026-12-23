@@ -44,7 +44,7 @@ export const discoveryFilters = {
     .string()
     .optional()
     .describe(
-      'Phrase in a subject or bookshelf, ignoring case and, on the local mirror, accents; blank means unset.',
+      'Phrase in a subject or bookshelf, ignoring case and, on the local mirror, accents, curly quotes, initial spacing, and dashes; blank means unset.',
     ),
   mime_type: z
     .string()
@@ -66,19 +66,19 @@ export const mirrorSearchFilters = {
     .string()
     .optional()
     .describe(
-      'Every word must match one creator’s name or aliases, ignoring case and accents. Requires the local mirror.',
+      'Every word must match one creator’s name or aliases, ignoring case, accents, curly quotes, initial spacing, and dashes. Requires the local mirror.',
     ),
   contributor: z
     .string()
     .optional()
     .describe(
-      'Every word must match a contributor name, ignoring case and accents. Requires the local mirror.',
+      'Every word must match a contributor name, ignoring case, accents, curly quotes, initial spacing, and dashes. Requires the local mirror.',
     ),
   contents: z
     .string()
     .optional()
     .describe(
-      'Literal phrase in the catalog table of contents, ignoring case, accents and whitespace runs. Requires the local mirror.',
+      'Literal phrase in the catalog table of contents, ignoring case, accents, curly quotes, initial spacing, dashes, and whitespace runs. Requires the local mirror.',
     ),
 };
 
@@ -90,13 +90,13 @@ export const discoveryCriteria = z.object({
     .string()
     .optional()
     .describe(
-      'Every nonblank word must occur in the title or an author name as a literal substring. The local mirror also searches alternative titles and ignores case and accents. Live matching is upstream-defined. More than four words require the local mirror.',
+      'Every nonblank word must occur in the title or an author name as a literal substring. The local mirror also searches alternative titles and ignores case, accents, curly quotes, initial spacing, and dashes. Live matching is upstream-defined. More than four words require the local mirror.',
     ),
   translator: z
     .string()
     .optional()
     .describe(
-      'Every nonblank word must occur in a translator name as a literal substring, ignoring case and accents. Requires the local mirror. Whitespace separates words.',
+      'Every nonblank word must occur in a translator name as a literal substring, ignoring case, accents, curly quotes, initial spacing, and dashes. Requires the local mirror. Whitespace separates words.',
     ),
   ids: z
     .array(z.number().int().positive())
@@ -143,7 +143,7 @@ const FOLDED_FILTERS = [
 ] as const satisfies readonly (keyof SearchParams)[];
 
 /**
- * The first supplied text filter the catalog fold leaves nothing of, such as a lone accent.
+ * The first supplied text filter the catalog fold leaves nothing of, such as a lone accent or dash.
  * Normalization would unset it, so the handlers refuse it. Blank and NUL-only values
  * count as unset.
  */

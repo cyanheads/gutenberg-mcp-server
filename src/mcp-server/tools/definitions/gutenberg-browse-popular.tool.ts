@@ -52,7 +52,7 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
       .string()
       .optional()
       .describe(
-        'Filter by a subject or bookshelf keyword (case-insensitive phrase match). Example: "science fiction", "adventure", "detective". Applies on top of the language filter.',
+        'Phrase to match against subjects and bookshelves, ignoring case and, on the local mirror, accents, curly quotes, initial spacing, and dashes. Example: "science fiction", "adventure", "detective". Applies on top of the language filter.',
       ),
     limit: discoveryLimit,
   }),
@@ -186,7 +186,7 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
     {
       reason: 'unsearchable_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The topic holds only accents or marks, which catalog matching ignores.',
+      when: 'The topic holds only accents, marks, or dashes, which catalog matching ignores.',
       recovery: 'Supply searchable topic text, or omit topic to browse without it.',
     },
     {
@@ -222,7 +222,7 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
     if (filter) {
       throw ctx.fail(
         'unsearchable_filter',
-        `The ${filter} value holds no searchable text, only accents or marks that catalog matching ignores.`,
+        `The ${filter} value holds no searchable text, only accents, marks, or dashes that catalog matching ignores.`,
         { filter },
       );
     }

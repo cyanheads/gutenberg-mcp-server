@@ -42,19 +42,19 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
       .string()
       .optional()
       .describe(
-        'Every word must match the title or an author name as a literal substring. The local mirror also searches alternative titles and ignores case and accents. The live catalog may require accents and accepts at most four words. Example: "dickens expectations".',
+        'Every word must match the title or an author name as a literal substring. The local mirror also searches alternative titles and ignores case, accents, curly quotes, initial spacing, and dashes. The live catalog may require accents and accepts at most four words. Example: "dickens expectations".',
       ),
     topic: z
       .string()
       .optional()
       .describe(
-        'Phrase to match against subjects and bookshelves, ignoring case and, on the local mirror, accents. Example: "detective" matches the "Detective Fiction" bookshelf and "Detective and mystery stories" subject. Separate from query — topic searches categorization metadata, not title/author.',
+        'Phrase to match against subjects and bookshelves, ignoring case and, on the local mirror, accents, curly quotes, initial spacing, and dashes. Example: "detective" matches the "Detective Fiction" bookshelf and "Detective and mystery stories" subject. Separate from query — topic searches categorization metadata, not title/author.',
       ),
     translator: z
       .string()
       .optional()
       .describe(
-        'Every nonblank whitespace-separated word must match a translator name as a literal substring, ignoring case and accents; words can land on different translators of one book. Requires the local mirror. Example: "maude" finds the Aylmer and Louise Maude translations. Result rows omit translators; gutenberg_get_book reports them.',
+        'Every nonblank whitespace-separated word must match a translator name as a literal substring, ignoring case, accents, curly quotes, initial spacing, and dashes; words can land on different translators of one book. Requires the local mirror. Example: "maude" finds the Aylmer and Louise Maude translations. Result rows omit translators; gutenberg_get_book reports them.',
       ),
     languages: z
       .array(z.string().min(2).max(3, LANGUAGE_CODE_MESSAGE))
@@ -187,7 +187,7 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
     {
       reason: 'unsearchable_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A query, author, contributor, contents, topic or translator value holds only accents or marks, which catalog matching ignores.',
+      when: 'A query, author, contributor, contents, topic or translator value holds only accents, marks, or dashes, which catalog matching ignores.',
       recovery:
         'Supply searchable text in the field named in the error, or omit that field to search without it.',
     },
@@ -255,7 +255,7 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
     if (filter) {
       throw ctx.fail(
         'unsearchable_filter',
-        `The ${filter} value holds no searchable text, only accents or marks that catalog matching ignores.`,
+        `The ${filter} value holds no searchable text, only accents, marks, or dashes that catalog matching ignores.`,
         { filter },
       );
     }

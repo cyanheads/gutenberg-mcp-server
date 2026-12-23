@@ -125,7 +125,7 @@ export function catalogStoreSpec(path: string): SqliteMirrorStoreSpec {
     path,
     table: CATALOG_TABLE,
     primaryKey: 'id',
-    version: 7,
+    version: 8,
     migrations: [
       {
         version: 2,
@@ -299,6 +299,68 @@ export function catalogStoreSpec(path: string): SqliteMirrorStoreSpec {
           db.exec(
             'CREATE INDEX IF NOT EXISTS books_uninspected_rdf ON books(id) WHERE author_aliases IS NULL',
           );
+        },
+      },
+      {
+        version: 8,
+        up(db) {
+          /**
+           * Re-fold all nine folded columns in place from persisted raw columns while
+           * suspending the FTS UPDATE trigger so indexed content is not rewritten.
+           */
+          const updateTrigger = db
+            .prepare<{ sql: string }>(
+              "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='books_au'",
+            )
+            .get()?.sql;
+          if (updateTrigger) db.exec('DROP TRIGGER books_au');
+          const read = db.prepare<CatalogBookRow>(
+            'SELECT id,title,authors,subjects,bookshelves,translators,translators_folded,author_aliases,alternative_titles,contents,contributors FROM books WHERE id > ? ORDER BY id LIMIT 500',
+          );
+          const write = db.prepare(
+            'UPDATE books SET title_folded=?,authors_folded=?,subjects_folded=?,bookshelves_folded=?,translators_folded=?,author_aliases_folded=?,alternatives_folded=?,contents_folded=?,contributors_folded=? WHERE id=?',
+          );
+          let after = 0;
+          for (;;) {
+            const rows = read.all(after);
+            if (rows.length === 0) break;
+            for (const row of rows) {
+              const folded = foldedFields(
+                row.title,
+                JSON.parse(row.authors) as Person[],
+                JSON.parse(row.subjects) as string[],
+                JSON.parse(row.bookshelves) as string[],
+              );
+              write.run(
+                folded.title_folded,
+                folded.authors_folded,
+                folded.subjects_folded,
+                folded.bookshelves_folded,
+                row.translators_folded == null
+                  ? null
+                  : foldedNames(JSON.parse(row.translators) as Person[]),
+                row.author_aliases == null
+                  ? null
+                  : JSON.stringify(
+                      (JSON.parse(row.author_aliases) as (string[] | null)[]).map(
+                        (list) => list?.map(foldCatalogText) ?? [],
+                      ),
+                    ),
+                row.alternative_titles == null
+                  ? null
+                  : JSON.stringify(
+                      (JSON.parse(row.alternative_titles) as string[]).map(foldCatalogText),
+                    ),
+                row.contents == null ? null : foldCatalogPhrase(row.contents),
+                row.contributors == null
+                  ? null
+                  : foldedNames(JSON.parse(row.contributors) as Person[]),
+                row.id,
+              );
+              after = row.id;
+            }
+          }
+          if (updateTrigger) db.exec(updateTrigger);
         },
       },
     ],
