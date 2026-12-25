@@ -608,6 +608,28 @@ const WHITESPACE_KEY = 0x20;
 /** Number of match starts returned per page, independently of the text chunk limit. */
 export const MATCH_PAGE_SIZE = 100;
 
+/** Maximum UTF-16 code units included on each side of a match in `match.contexts`. */
+const MATCH_CONTEXT_RADIUS = 80;
+
+/**
+ * Stored text from the start of the line where the match begins to the end of the line
+ * where it ends, cut to at most {@link MATCH_CONTEXT_RADIUS} UTF-16 code units on each
+ * side of the match without splitting a surrogate pair. Runs in O(1) bounded steps.
+ */
+function extractMatchContext(text: string, matchStart: number, matchEnd: number): string {
+  const leftMin = Math.max(0, matchStart - MATCH_CONTEXT_RADIUS);
+  let ctxStart = matchStart;
+  while (ctxStart > leftMin && text.charCodeAt(ctxStart - 1) !== 0x0a) ctxStart -= 1;
+  if (splitsCharacter(text, ctxStart)) ctxStart += 1;
+
+  const rightMax = Math.min(text.length, matchEnd + MATCH_CONTEXT_RADIUS);
+  let ctxEnd = matchEnd;
+  while (ctxEnd < rightMax && text.charCodeAt(ctxEnd) !== 0x0a) ctxEnd += 1;
+  if (splitsCharacter(text, ctxEnd)) ctxEnd -= 1;
+
+  return text.slice(ctxStart, ctxEnd);
+}
+
 /** Comparison key per UTF-16 code unit, indexed by unit. Built by the first search. */
 let passageKeys: Uint16Array | undefined;
 
@@ -1144,6 +1166,7 @@ export class GutenbergTextService {
     /** Stored-text start of the last `size` keys, a ring indexed by key count. */
     const starts = new Int32Array(size);
     const offsets: number[] | undefined = allMatches ? [] : undefined;
+    const contexts: string[] | undefined = allMatches ? [] : undefined;
     let pageEnd = from;
     let firstOffset = 0;
     let firstLength = 0;
@@ -1178,8 +1201,9 @@ export class GutenbergTextService {
         firstOffset = matchStart;
         firstLength = position - matchStart;
       }
-      if (matchCount < MATCH_PAGE_SIZE && offsets) {
+      if (matchCount < MATCH_PAGE_SIZE && offsets && contexts) {
         offsets.push(matchStart);
+        contexts.push(extractMatchContext(text, matchStart, position));
         pageEnd = position;
       }
       matchCount += 1;
@@ -1191,11 +1215,12 @@ export class GutenbergTextService {
       laterMatches: matchCount - 1,
       ...(wholeWords && { wholeWords }),
     };
-    if (offsets) {
+    if (offsets && contexts) {
       const offsetsTruncated = matchCount > MATCH_PAGE_SIZE;
       return {
         ...first,
         offsets,
+        contexts,
         offsetsTruncated,
         ...(offsetsTruncated && { nextOffset: pageEnd }),
       };

@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { gutenbergBrowsePopular } from '@/mcp-server/tools/definitions/gutenberg-browse-popular.tool.js';
 import { gutenbergSearchBooks } from '@/mcp-server/tools/definitions/gutenberg-search-books.tool.js';
 import {
+  CATALOG_MEDIA_TYPES,
   discoveryCriteria,
   discoveryFilters,
   discoveryNotice,
@@ -18,6 +19,7 @@ const FOLDED_FILTERS = [
   'query',
   'author',
   'contributor',
+  'editor',
   'contents',
   'topic',
   'translator',
@@ -153,6 +155,47 @@ describe('shared discovery criteria', () => {
       const entry = tool.errors?.find((item) => item.reason === 'unsearchable_filter');
       expect(entry?.when).toContain('dashes');
     }
+  });
+
+  it('lists all seven catalog media types in descriptions and empty-result notices only when none match (#99)', async () => {
+    for (const schema of [
+      discoveryFilters.media_type,
+      gutenbergSearchBooks.input.shape.media_type,
+      gutenbergBrowsePopular.input.shape.media_type,
+    ]) {
+      for (const mediaType of CATALOG_MEDIA_TYPES) {
+        expect(schema.description).toContain(mediaType);
+      }
+      expect(schema.description).not.toMatch(/\d{3,}/);
+    }
+
+    const ctx = createMockContext();
+    const empty = { books: [], source: 'mirror', page: 1, hasMore: false };
+    const expectedSentence =
+      'Catalog media types are Text, Sound, Dataset, Image, MovingImage, Collection and StillImage.';
+
+    expect(await discoveryNotice({ media_type: ['Audio'] }, empty, ctx)).toContain(
+      expectedSentence,
+    );
+    expect(await discoveryNotice({ media_type: ['Audio', 'Video'] }, empty, ctx)).toContain(
+      expectedSentence,
+    );
+    expect(await discoveryNotice({ media_type: ['Text'] }, empty, ctx)).not.toContain(
+      expectedSentence,
+    );
+    expect(await discoveryNotice({ media_type: ['sound'] }, empty, ctx)).not.toContain(
+      expectedSentence,
+    );
+    expect(
+      await discoveryNotice({ media_type: ['Audio', 'stillimage'] }, empty, ctx),
+    ).not.toContain(expectedSentence);
+  });
+
+  it('documents that contributor excludes authors, translators, and editors (#97)', () => {
+    const desc = gutenbergSearchBooks.input.shape.contributor.description ?? '';
+    expect(desc).toContain('author');
+    expect(desc).toContain('translator');
+    expect(desc).toContain('editor');
   });
 
   it.each(['line ending newline', 'repeated line breaks'])(

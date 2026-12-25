@@ -470,6 +470,8 @@ describe('gutenbergBrowsePopular', () => {
             id: 1342,
             title: 'Pride and Prejudice',
             authors: [{ name: 'Austen, Jane', birth_year: 1775, death_year: 1817 }],
+            translators: [],
+            editors: [],
             languages: ['en'],
             download_count: 75000,
             has_plain_text: true,
@@ -481,6 +483,8 @@ describe('gutenbergBrowsePopular', () => {
             id: 11,
             title: 'Alice in Wonderland',
             authors: [{ name: 'Carroll, Lewis', birth_year: 1832, death_year: 1898 }],
+            translators: [],
+            editors: [],
             languages: ['en'],
             download_count: 65000,
             has_plain_text: true,
@@ -514,6 +518,8 @@ describe('gutenbergBrowsePopular', () => {
             id: 99,
             title: 'Anon Work',
             authors: [{ name: 'Anonymous', birth_year: null, death_year: null }],
+            translators: [],
+            editors: [],
             languages: ['en'],
             download_count: 100,
             has_plain_text: false,
@@ -621,6 +627,8 @@ describe('gutenbergBrowsePopular — content[] reads back as structuredContent',
     id: 1342,
     title: 'Pride and Prejudice',
     authors: [{ name: 'Austen, Jane', birth_year: 1775, death_year: 1817 }],
+    translators: [],
+    editors: [],
     languages: ['en'],
     download_count: 75000,
     has_plain_text: true,
@@ -640,9 +648,16 @@ describe('gutenbergBrowsePopular — content[] reads back as structuredContent',
 
   /** The list a reader should get, written from the raw values instead of from format(). */
   function wantList(books: Row[]): string {
+    const formatPerson = (p: Row['authors'][number]) =>
+      p.birth_year != null || p.death_year != null
+        ? `${p.name} (${p.birth_year ?? '?'}–${p.death_year ?? '?'})`
+        : p.name;
+    const formatPeople = (list: Row['translators']) =>
+      list.length > 0 ? list.map(formatPerson).join(', ') : 'None';
     const items = books.map((book) => {
-      const authors = book.authors.map((a) => `${a.name} (${a.birth_year ?? '?'}–${a.death_year})`);
-      return `[${book.id}] ${book.title} — ${authors.join(', ') || 'Unknown'}\nLang: ${book.languages.join(', ')} | Downloads in the last 30 days (source snapshot): ${book.download_count.toLocaleString()} | Plain text: Yes | Readable: Yes\nMedia: ${book.media_type} | LCC: ${book.lcc === null ? 'Not available' : book.lcc.join('; ') || 'None'}`;
+      const authors = book.authors.map(formatPerson);
+      const editors = book.editors === null ? 'Not available' : formatPeople(book.editors);
+      return `[${book.id}] ${book.title} — ${authors.join(', ') || 'Unknown'}\nLang: ${book.languages.join(', ')} | Downloads in the last 30 days (source snapshot): ${book.download_count.toLocaleString()} | Plain text: Yes | Readable: Yes\nTranslators: ${formatPeople(book.translators)} | Editors: ${editors}\nMedia: ${book.media_type} | LCC: ${book.lcc === null ? 'Not available' : book.lcc.join('; ') || 'None'}`;
     });
     return `Top ${books.length} of ${books.length} known matches\n\nRequested limit: 32 | Applied limit: 32\n\n${items.join('\n')}`;
   }
@@ -680,8 +695,46 @@ describe('gutenbergBrowsePopular — content[] reads back as structuredContent',
     expect(readBack(contentText(result)).blocks[2]).toEqual({
       container: 'list',
       kind: 'paragraph',
-      text: `[${id}] ${title} — Author ${id} (1800–1900)\nLang: en | Downloads in the last 30 days (source snapshot): ${(10000 - id).toLocaleString()} | Plain text: Yes | Readable: Yes\nMedia: Text | LCC: Not available`,
+      text: `[${id}] ${title} — Author ${id} (1800–1900)\nLang: en | Downloads in the last 30 days (source snapshot): ${(10000 - id).toLocaleString()} | Plain text: Yes | Readable: Yes\nTranslators: None | Editors: None\nMedia: Text | LCC: Not available`,
     });
+  });
+
+  it('reads translators and editors (including null live editors and hostile names) on both surfaces (#96)', async () => {
+    mockGutendexService.searchBooks.mockResolvedValue({
+      source: 'live',
+      catalogAsOf: null,
+      books: [
+        {
+          ...makeBook(57584),
+          authors: [],
+          translators: [{ name: 'Maude, Aylmer', birth_year: 1858, death_year: 1938 }],
+          editors: [{ name: ACTIVE_MARKDOWN, birth_year: 1862, death_year: 1937 }],
+        },
+        {
+          ...makeBook(6130),
+          translators: [],
+          editors: null,
+        },
+      ],
+      totalCount: 2,
+      hasMore: false,
+      page: 1,
+    });
+    const result = await runToolContract(gutenbergBrowsePopular, {});
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as BrowseOutput;
+    expect(structured.books[0]?.translators).toEqual([
+      { name: 'Maude, Aylmer', birth_year: 1858, death_year: 1938 },
+    ]);
+    expect(structured.books[0]?.editors).toEqual([
+      { name: ACTIVE_MARKDOWN, birth_year: 1862, death_year: 1937 },
+    ]);
+    expect(structured.books[1]?.editors).toBeNull();
+    const rendered = readBack(contentText(result)).text;
+    expect(rendered).toContain(
+      `Translators: Maude, Aylmer (1858–1938) | Editors: ${ACTIVE_MARKDOWN} (1862–1937)`,
+    );
+    expect(rendered).toContain('Translators: None | Editors: Not available');
   });
 
   it('leaves a value with nothing to encode byte-identical', () => {

@@ -8,34 +8,19 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getGutendexService } from '@/services/gutendex/gutendex-service.js';
-import type { Person } from '@/services/gutendex/types.js';
 import {
   catalogAsOfSchema,
   catalogProvenanceTrailer,
   lccSchema,
   renderCatalogList,
+  renderPeople,
+  renderPerson,
 } from '../catalog-output.js';
-
-/** Render a credited person's name and both lifespan bounds. */
-function renderPerson(person: Person): string {
-  const name = escapeMarkdownInline(person.name);
-  return person.birth_year === null && person.death_year === null
-    ? name
-    : `${name} (${person.birth_year ?? '?'}–${person.death_year ?? '?'})`;
-}
-
-/**
- * Render a person list for `content[]`, stating an empty list explicitly so a
- * content[]-only client can tell "no editors" from "editors not reported".
- */
-function renderPeople(people: readonly Person[]): string {
-  return people.length ? people.map(renderPerson).join(', ') : 'None';
-}
 
 export const gutenbergGetBook = tool('gutenberg_get_book', {
   title: 'Get Gutenberg Book',
   description:
-    'Fetch Project Gutenberg metadata by book ID: titles, author names and aliases, translators, editors, contributor credits, edition notes, release date, imprint, reading ease, table of contents, subjects, classification, and available formats. Use is_readable before gutenberg_get_text.',
+    'Fetch Project Gutenberg metadata by book ID: titles, author names and aliases, translators, editors, contributor credits, edition and series statements, source notes, release date, imprint, reading ease, table of contents, subjects, classification, and available formats. Use is_readable before gutenberg_get_text.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   inputAliases: { book_id: 'id' },
 
@@ -156,6 +141,16 @@ export const gutenbergGetBook = tool('gutenberg_get_book', {
       .string()
       .nullable()
       .describe('Project Gutenberg ebook release date (YYYY-MM-DD), or null if unavailable.'),
+    edition: z
+      .string()
+      .nullable()
+      .describe('Catalog edition statement (MARC 250), or null when absent or unavailable.'),
+    series: z
+      .array(z.string())
+      .nullable()
+      .describe(
+        'Catalog series statements (MARC 440) in document order. [] means none in the RDF; null means unavailable.',
+      ),
     source_imprint: z
       .string()
       .nullable()
@@ -253,7 +248,7 @@ export const gutenbergGetBook = tool('gutenberg_get_book', {
       alternative_titles: book.alternative_titles,
       authors: book.authors,
       translators: book.translators,
-      editors: book.editors,
+      editors: book.editors ?? [],
       contributors: book.contributors,
       subjects: book.subjects,
       lcc: book.lcc,
@@ -269,6 +264,8 @@ export const gutenbergGetBook = tool('gutenberg_get_book', {
       is_readable: book.is_readable,
       source_notes: book.source_notes,
       release_date: book.release_date,
+      edition: book.edition,
+      series: book.series,
       source_imprint: book.source_imprint,
       reading_ease: book.reading_ease,
       contents: book.contents,
@@ -313,6 +310,8 @@ export const gutenbergGetBook = tool('gutenberg_get_book', {
     lines.push(`**LCC:** ${renderCatalogList(result.lcc)}`);
     lines.push(`**Bookshelves:** ${renderCatalogList(result.bookshelves)}`);
     lines.push(`**Release date:** ${escapeMarkdownInline(result.release_date ?? 'Not available')}`);
+    lines.push(`**Edition:** ${escapeMarkdownInline(result.edition ?? 'Not available')}`);
+    lines.push(`**Series:** ${renderCatalogList(result.series)}`);
     lines.push(
       `**Source imprint:** ${escapeMarkdownInline(result.source_imprint ?? 'Not available')}`,
     );

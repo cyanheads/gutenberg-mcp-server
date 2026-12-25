@@ -17,8 +17,11 @@ import {
   catalogAsOfSchema,
   catalogProvenanceTrailer,
   discoveryAuthors,
+  discoveryPersonSchema,
   lccSchema,
   renderCatalogList,
+  renderNullablePeople,
+  renderPeople,
 } from '../catalog-output.js';
 import {
   discoveryCriteria,
@@ -80,6 +83,15 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
                   .describe('Author entry.'),
               )
               .describe('Author(s).'),
+            translators: z
+              .array(discoveryPersonSchema)
+              .describe('Translator(s) of the work. Empty when none are credited.'),
+            editors: z
+              .array(discoveryPersonSchema)
+              .nullable()
+              .describe(
+                'Editor(s) of the work. [] means none are credited; null means unavailable from an older live catalog.',
+              ),
             languages: z.array(z.string()).describe('Language codes.'),
             media_type: z.string().describe('Catalog media type, such as "Text" or "Sound".'),
             lcc: lccSchema,
@@ -294,6 +306,8 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
         id: b.id,
         title: b.title,
         authors: discoveryAuthors(b.authors),
+        translators: discoveryAuthors(b.translators),
+        editors: b.editors === null ? null : discoveryAuthors(b.editors),
         languages: b.languages,
         media_type: b.media_type,
         lcc: b.lcc,
@@ -332,6 +346,9 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
       lines.push(`${idx + 1}. **[${book.id}]** ${escapeMarkdownInline(book.title)} — ${authorStr}`);
       lines.push(
         `   Lang: ${book.languages.map(escapeMarkdownInline).join(', ')} | Downloads in the last 30 days (source snapshot): ${book.download_count.toLocaleString()} | Plain text: ${book.has_plain_text ? 'Yes' : 'No'} | Readable: ${book.is_readable ? 'Yes' : 'No'}`,
+      );
+      lines.push(
+        `   Translators: ${renderPeople(book.translators)} | Editors: ${renderNullablePeople(book.editors)}`,
       );
       lines.push(
         `   Media: ${escapeMarkdownInline(book.media_type)} | LCC: ${renderCatalogList(book.lcc)}`,

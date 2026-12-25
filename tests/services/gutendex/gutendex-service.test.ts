@@ -999,9 +999,9 @@ describe('GutendexService — live page validation', () => {
       { authors: [{ name: 'Anonymous', birth_year: null, death_year: null }] },
       { authors: [expect.objectContaining({ birth_year: null, death_year: null })] },
     ],
-    ['no editors', { editors: undefined }, { editors: [] }],
+    ['no editors', { editors: undefined }, { editors: null }],
     ['empty editors', { editors: [] }, { editors: [] }],
-    ['null editors', { editors: null }, { editors: [] }],
+    ['null editors', { editors: null }, { editors: null }],
     ['no summaries', { summaries: undefined }, { summaries: [], summary: null }],
     ['empty summaries', { summaries: [] }, { summaries: [], summary: null }],
     ['null summaries', { summaries: null }, { summaries: [], summary: null }],
@@ -1429,7 +1429,7 @@ describe('GutendexService — per-book RDF lookup', () => {
     expect(await service.getBook(84, ctx)).toEqual(first);
     expect(http.calls).toHaveLength(1);
     // The entry is the parsed record, not the RDF document it came from.
-    expect(await ctx.state.get('gutenberg/book/v2/84')).toEqual(first);
+    expect(await ctx.state.get('gutenberg/book/v3/84')).toEqual(first);
 
     vi.setSystemTime(new Date('2026-11-11T01:00:01Z'));
     await service.getBook(84, ctx);
@@ -1441,12 +1441,15 @@ describe('GutendexService — per-book RDF lookup', () => {
     const ctx = createMockContext();
     await ctx.state.set('gutendex/book/84', { ...rawBook, id: 84, title: 'Stale Gutendex shape' });
     await ctx.state.set('gutenberg/book/v1/84', { id: 84, title: 'Stale RDF shape' });
+    await ctx.state.set('gutenberg/book/v2/84', { id: 84, title: 'Stale v2 RDF shape' });
 
     const book = await makeService().getBook(84, ctx);
 
     expect(book.title).toBe(FRANKENSTEIN);
     expect(book).toMatchObject({
       id: 84,
+      edition: null,
+      series: [],
       lcc: expect.any(Array),
       release_date: expect.any(String),
     });
@@ -1590,16 +1593,15 @@ describe('GutendexService — normalizeBook fidelity', () => {
     expect(book?.summary).toBe('The first English translation of Julie, ou La Nouvelle Heloise.');
   });
 
-  it('falls back to empty collections when upstream omits editors and summaries', async () => {
-    // Gutendex sends both keys, but the raw type marks them optional and older
-    // cached payloads may predate a field — normalization must not throw or
-    // invent entries.
+  it('preserves null editors and empty summaries when upstream omits both', async () => {
+    // Older self-hosted Gutendex instances omit editors (added Oct 2025) and summaries;
+    // editors stays null so callers never confuse an older server with zero editors.
     http.route({ match: ANY_CATALOG_URL, respond: () => Response.json(pageOf(rawBook)) });
     const ctx = createMockContext({ errors: gutenbergSearchBooks.errors });
 
     const [book] = (await makeService().searchBooks({ ids: [1342] }, ctx)).books;
 
-    expect(book?.editors).toEqual([]);
+    expect(book?.editors).toBeNull();
     expect(book?.summaries).toEqual([]);
     expect(book?.summary).toBeNull();
   });

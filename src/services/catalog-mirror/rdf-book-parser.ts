@@ -221,8 +221,8 @@ function contributorsOf(ebook: XmlNode): Contributor[] {
   return contributors;
 }
 
-/** Remove subfield boundaries and a missing designator before an uppercase value. */
-function sourceImprint(value: string | undefined): string | null {
+/** Remove MARC subfield markers and collapse whitespace on imprint, edition, and series statements. */
+function cleanMarcStatement(value: string | undefined): string | null {
   return (
     value
       ?.replace(/\$[a-z]|\$(?=\p{Lu})/gu, ' ')
@@ -350,14 +350,19 @@ export function parseBookRdf(xml: string, id: number): Book | null {
   const source_notes = asArray(ebook['dcterms:description'])
     .map(textOf)
     .filter((text): text is string => text !== undefined);
+  const series = asArray(ebook['pgterms:marc440'])
+    .map((entry) => cleanMarcStatement(textOf(entry)))
+    .filter((text): text is string => text !== null);
   return {
     ...raw,
     alternative_titles: directTexts(ebook['dcterms:alternative']),
     contributors: contributorsOf(ebook),
     contents: contents?.trim() ? contents : null,
+    edition: cleanMarcStatement(textOf(asArray(ebook['pgterms:marc250'])[0])),
     release_date: textOf(asArray(ebook['dcterms:issued'])[0]) || null,
     reading_ease: textOf(asArray(ebook['pgterms:marc908'])[0]) || null,
-    source_imprint: sourceImprint(textOf(asArray(ebook['pgterms:marc260'])[0])),
+    series,
+    source_imprint: cleanMarcStatement(textOf(asArray(ebook['pgterms:marc260'])[0])),
     lcc,
     summary: summaries[0] ?? null,
     has_plain_text: hasPlainText(raw),

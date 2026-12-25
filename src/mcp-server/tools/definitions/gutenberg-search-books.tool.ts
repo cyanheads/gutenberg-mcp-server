@@ -13,8 +13,11 @@ import {
   catalogAsOfSchema,
   catalogProvenanceTrailer,
   discoveryAuthors,
+  discoveryPersonSchema,
   lccSchema,
   renderCatalogList,
+  renderNullablePeople,
+  renderPeople,
 } from '../catalog-output.js';
 import {
   discoveryCriteria,
@@ -29,7 +32,7 @@ import {
 export const gutenbergSearchBooks = tool('gutenberg_search_books', {
   title: 'Search Gutenberg Books',
   description:
-    'Search the Project Gutenberg catalog by title or author. The local mirror also searches alternative titles. Filter by author, contributor, table of contents, topic, language, translator, author lifespan, IDs, media type, Library of Congress Classification, MIME prefix or copyright status. Check each filter’s local mirror requirements. Results include media type, classification, download counts and readability. Use gutenberg_get_book for full metadata.',
+    'Search the Project Gutenberg catalog by title or author. The local mirror also searches alternative titles. Filter by author, translator, editor, contributor, table of contents, topic, language, author lifespan, IDs, media type, Library of Congress Classification, MIME prefix or copyright status. Check each filter’s local mirror requirements. Results include authors, translators, editors, media type, classification, download counts and readability. Use gutenberg_get_book for full metadata.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -42,7 +45,7 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
       .string()
       .optional()
       .describe(
-        'Every word must match the title or an author name as a literal substring. The local mirror also searches alternative titles and ignores case, accents, curly quotes, initial spacing, and dashes. The live catalog may require accents and accepts at most four words. Example: "dickens expectations".',
+        'Every word must match the title or an author name as a literal substring. The local mirror also searches alternative titles and ignores case, accents, curly quotes, initial spacing, dashes, and surrounding , ; : " ( ) [ ] (plus ?, !, \' on an empty retry). The live catalog may require accents and accepts at most four words. Example: "dickens expectations".',
       ),
     topic: z
       .string()
@@ -54,7 +57,7 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
       .string()
       .optional()
       .describe(
-        'Every nonblank whitespace-separated word must match a translator name as a literal substring, ignoring case, accents, curly quotes, initial spacing, and dashes; words can land on different translators of one book. Requires the local mirror. Example: "maude" finds the Aylmer and Louise Maude translations. Result rows omit translators; gutenberg_get_book reports them.',
+        'Every nonblank whitespace-separated word must match a translator name as a literal substring, ignoring case, accents, curly quotes, initial spacing, dashes, and surrounding , ; : " ( ) [ ] (plus ?, !, \' on an empty retry); words can land on different translators of one book. Requires the local mirror. Example: "maude" finds the Aylmer and Louise Maude translations.',
       ),
     languages: z
       .array(z.string().min(2).max(3, LANGUAGE_CODE_MESSAGE))
@@ -129,6 +132,15 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
                   .describe('Author entry.'),
               )
               .describe('Author(s) of the work.'),
+            translators: z
+              .array(discoveryPersonSchema)
+              .describe('Translator(s) of the work. Empty when none are credited.'),
+            editors: z
+              .array(discoveryPersonSchema)
+              .nullable()
+              .describe(
+                'Editor(s) of the work. [] means none are credited; null means unavailable from an older live catalog.',
+              ),
             languages: z.array(z.string()).describe('Catalog language codes for this edition.'),
             subjects: z.array(z.string()).describe('Library of Congress subject headings.'),
             media_type: z.string().describe('Catalog media type, such as "Text" or "Sound".'),
@@ -187,7 +199,7 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
     {
       reason: 'unsearchable_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A query, author, contributor, contents, topic or translator value holds only accents, marks, or dashes, which catalog matching ignores.',
+      when: 'A query, author, contributor, editor, contents, topic or translator value holds only accents, marks, or dashes, which catalog matching ignores.',
       recovery:
         'Supply searchable text in the field named in the error, or omit that field to search without it.',
     },
@@ -201,7 +213,7 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
     {
       reason: 'filter_requires_mirror',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'An author, contributor, contents, media type or LCC filter was supplied while the local mirror could not answer.',
+      when: 'An author, contributor, editor, contents, media type or LCC filter was supplied while the local mirror could not answer.',
       recovery:
         'Remove the filter named in the error, or ask the server operator to initialize or repair the local catalog mirror.',
       thrownBy: 'service',
@@ -272,6 +284,7 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
       query: input.query,
       topic: input.topic,
       translator: input.translator,
+      editor: input.editor,
       languages: input.languages,
       page: input.page,
     });
@@ -304,12 +317,17 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
       throw err;
     });
 
-    const notice = await discoveryNotice(criteria, result, ctx);
+    const effectiveCriteria =
+      result.source === 'mirror' && result.effectiveParams ? result.effectiveParams : criteria;
+    if (effectiveCriteria !== criteria) {
+      ctx.enrich({ effectiveCriteria: discoveryCriteria.parse(effectiveCriteria) });
+    }
+    const notice = await discoveryNotice(effectiveCriteria, result, ctx);
     if (notice) ctx.enrich.notice(notice);
     if (result.source === 'mirror' || result.source === 'live')
       ctx.enrich({ catalogSource: result.source, catalogAsOf: result.catalogAsOf });
 
-    const { requestedLimit, appliedLimit } = discoveryWindow(criteria);
+    const { requestedLimit, appliedLimit } = discoveryWindow(effectiveCriteria);
     return {
       requestedLimit,
       appliedLimit,
@@ -317,6 +335,8 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
         id: b.id,
         title: b.title,
         authors: discoveryAuthors(b.authors),
+        translators: discoveryAuthors(b.translators),
+        editors: b.editors === null ? null : discoveryAuthors(b.editors),
         languages: b.languages,
         subjects: b.subjects,
         media_type: b.media_type,
@@ -356,6 +376,9 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
       lines.push(`**[${book.id}]** ${escapeMarkdownInline(book.title)}`);
       lines.push(
         `  Authors: ${authorStr} | Lang: ${book.languages.map(escapeMarkdownInline).join(', ')} | Downloads in the last 30 days (source snapshot): ${book.download_count.toLocaleString()} | Plain text: ${book.has_plain_text ? 'Yes' : 'No'} | Readable: ${book.is_readable ? 'Yes' : 'No'}`,
+      );
+      lines.push(
+        `  Translators: ${renderPeople(book.translators)} | Editors: ${renderNullablePeople(book.editors)}`,
       );
       // Unconditional: structuredContent carries `subjects: []` verbatim, so a
       // content[]-only client needs the empty case stated, not the line dropped.

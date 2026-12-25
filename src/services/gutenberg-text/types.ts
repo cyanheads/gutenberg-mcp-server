@@ -32,6 +32,8 @@ export interface PassageOptions {
 
 /** First occurrence of a passage, in the same coordinates as `offset` and `totalChars`. */
 export interface PassageMatch {
+  /** Stored line around each offset in `offsets`, cut to at most 80 UTF-16 units per side. */
+  contexts?: string[];
   /** Non-overlapping occurrences after this one. */
   laterMatches: number;
   /** Matched span in the stored text; differs from the search text across whitespace runs. */

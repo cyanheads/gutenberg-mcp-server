@@ -14,6 +14,19 @@ import {
 export const LANGUAGE_CODE_MESSAGE =
   'Use a catalog language code such as "en" or "fr". Pass several codes as separate items.';
 
+/** Known Project Gutenberg catalog media types, ordered by catalog frequency. */
+export const CATALOG_MEDIA_TYPES = [
+  'Text',
+  'Sound',
+  'Dataset',
+  'Image',
+  'MovingImage',
+  'Collection',
+  'StillImage',
+] as const;
+
+const CATALOG_MEDIA_TYPES_LOWER = new Set(CATALOG_MEDIA_TYPES.map((value) => value.toLowerCase()));
+
 /** Shared page size accepted by both discovery tools. */
 export const discoveryLimit = z
   .number()
@@ -28,7 +41,7 @@ export const discoveryFilters = {
     .array(z.string())
     .optional()
     .describe(
-      'Any listed catalog media type, matched exactly ignoring case. Examples: ["Text"], ["Sound"]. Requires the local mirror.',
+      'Any listed catalog media type, matched exactly ignoring case. Catalog media types: Text, Sound, Dataset, Image, MovingImage, Collection, StillImage. Requires the local mirror.',
     ),
   lcc: z
     .array(z.string())
@@ -66,13 +79,19 @@ export const mirrorSearchFilters = {
     .string()
     .optional()
     .describe(
-      'Every word must match one creator’s name or aliases, ignoring case, accents, curly quotes, initial spacing, and dashes. Requires the local mirror.',
+      'Every word must match one creator’s name or aliases, ignoring case, accents, curly quotes, initial spacing, dashes, and surrounding , ; : " ( ) [ ] (plus ?, !, \' on an empty retry). Requires the local mirror.',
     ),
   contributor: z
     .string()
     .optional()
     .describe(
-      'Every word must match a contributor name, ignoring case, accents, curly quotes, initial spacing, and dashes. Requires the local mirror.',
+      'Every word must match a credited contributor name outside authors, translators, and editors (use author, translator, or editor for those roles), ignoring case, accents, curly quotes, initial spacing, dashes, and surrounding , ; : " ( ) [ ] (plus ?, !, \' on an empty retry). Requires the local mirror.',
+    ),
+  editor: z
+    .string()
+    .optional()
+    .describe(
+      'Every nonblank word must match an editor name as a literal substring, ignoring case, accents, curly quotes, initial spacing, dashes, and surrounding , ; : " ( ) [ ] (plus ?, !, \' on an empty retry); words can land on different editors of one book. Requires the local mirror.',
     ),
   contents: z
     .string()
@@ -90,13 +109,13 @@ export const discoveryCriteria = z.object({
     .string()
     .optional()
     .describe(
-      'Every nonblank word must occur in the title or an author name as a literal substring. The local mirror also searches alternative titles and ignores case, accents, curly quotes, initial spacing, and dashes. Live matching is upstream-defined. More than four words require the local mirror.',
+      'Every nonblank word must occur in the title or an author name as a literal substring. The local mirror also searches alternative titles and ignores case, accents, curly quotes, initial spacing, dashes, and surrounding , ; : " ( ) [ ] (plus ?, !, \' on an empty retry). Live matching is upstream-defined. More than four words require the local mirror.',
     ),
   translator: z
     .string()
     .optional()
     .describe(
-      'Every nonblank word must occur in a translator name as a literal substring, ignoring case, accents, curly quotes, initial spacing, and dashes. Requires the local mirror. Whitespace separates words.',
+      'Every nonblank word must occur in a translator name as a literal substring, ignoring case, accents, curly quotes, initial spacing, dashes, and surrounding , ; : " ( ) [ ] (plus ?, !, \' on an empty retry). Requires the local mirror. Whitespace separates words.',
     ),
   ids: z
     .array(z.number().int().positive())
@@ -137,6 +156,7 @@ const FOLDED_FILTERS = [
   'query',
   'author',
   'contributor',
+  'editor',
   'contents',
   'topic',
   'translator',
@@ -160,6 +180,9 @@ export function unsearchableFilter(
 const PARTIAL_RDF_NOTICE =
   'RDF metadata coverage is partial. Some catalog rows still need inspection, so the books shown and the match count only reflect known matches. Ask the operator to run mirror refresh before relying on these filters.';
 
+const IGNORED_SENTENCE_PUNCTUATION_NOTICE =
+  "No books matched with ?, !, or ' kept; results ignore ?, !, and ' at word ends.";
+
 /** Compose discovery guidance once from the supplied criteria and the source that answered. */
 export async function discoveryNotice(
   criteria: SearchParams,
@@ -169,23 +192,27 @@ export async function discoveryNotice(
     page: number;
     hasMore: boolean;
     partialCoverage?: true;
+    ignoredSentencePunctuation?: true;
   },
   ctx: Context,
 ): Promise<string | undefined> {
   if (criteria.ids?.length === 0)
     return 'The empty ID selection selects no books. Supply one or more IDs, or omit ids to search the catalog.';
   if (result.partialCoverage) {
+    const parts = [PARTIAL_RDF_NOTICE];
+    if (result.ignoredSentencePunctuation) parts.push(IGNORED_SENTENCE_PUNCTUATION_NOTICE);
     if (
       criteria.ids?.length &&
       result.page === 1 &&
       !result.hasMore &&
       result.books.length < new Set(criteria.ids).size
     ) {
-      return `${PARTIAL_RDF_NOTICE} Omitted IDs may still match after refresh.`;
+      parts.push('Omitted IDs may still match after refresh.');
     }
-    return PARTIAL_RDF_NOTICE;
+    return parts.join(' ');
   }
   const notices: string[] = [];
+  if (result.ignoredSentencePunctuation) notices.push(IGNORED_SENTENCE_PUNCTUATION_NOTICE);
   if (
     result.source === 'live' &&
     criteria.author_year_start !== undefined &&
@@ -199,6 +226,7 @@ export async function discoveryNotice(
       'query',
       'author',
       'contributor',
+      'editor',
       'contents',
       'topic',
       'translator',
@@ -218,6 +246,13 @@ export async function discoveryNotice(
     if (criteria.mime_type)
       notices.push(
         'MIME filters match prefixes such as "application/pdf" or "text/plain", not file extensions.',
+      );
+    if (
+      criteria.media_type?.length &&
+      !criteria.media_type.some((value) => CATALOG_MEDIA_TYPES_LOWER.has(value.toLowerCase()))
+    )
+      notices.push(
+        'Catalog media types are Text, Sound, Dataset, Image, MovingImage, Collection and StillImage.',
       );
     if (result.source === 'mirror' && criteria.query && !criteria.author)
       notices.push('If you are searching for a creator by an alias, use the author filter.');

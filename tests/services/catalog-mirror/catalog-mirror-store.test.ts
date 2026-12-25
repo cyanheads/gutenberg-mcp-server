@@ -16,6 +16,8 @@ import {
   bookFromRow,
   CATALOG_FTS_COLUMNS,
   catalogStoreSpec,
+  hasUninspectedBookDetails,
+  hasUninspectedRdf,
   rowFromBook,
 } from '@/services/catalog-mirror/catalog-mirror-store.js';
 import { parseBookRdf } from '@/services/catalog-mirror/rdf-book-parser.js';
@@ -129,7 +131,7 @@ describe('catalogStoreSpec', () => {
     try {
       const db = await store.raw();
       db.exec('DROP TRIGGER assert_v8_folded_fts');
-      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 8 }]);
+      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 9 }]);
       expect(await store.readState()).toEqual(beforeState);
 
       const first = db.prepare<Record<string, unknown>>('SELECT * FROM books WHERE id = 1').get();
@@ -243,9 +245,12 @@ describe('catalogStoreSpec', () => {
       'contents_folded',
       'contributors',
       'contributors_folded',
+      'edition',
+      'editors_folded',
       'lcc',
       'reading_ease',
       'release_date',
+      'series',
       'source_imprint',
     ] as const) {
       delete oldRow[key];
@@ -266,7 +271,7 @@ describe('catalogStoreSpec', () => {
       const before = await old.readState();
       await old.close();
       const db = await store.raw();
-      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 8 }]);
+      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 9 }]);
       expect(await store.readState()).toEqual(before);
       expect(
         db
@@ -619,7 +624,7 @@ describe('catalogStoreSpec', () => {
               .all(),
           ).toEqual([{ translators_folded: '["grenier, edouard","maude, louise"]' }]);
           expect(await store.readState()).toEqual(before);
-          expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 8 }]);
+          expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 9 }]);
           expect((await store.integrityCheck()).ok).toBe(true);
 
           for (const translator of ['ÉDOUARD', 'louise grenier']) {
@@ -689,14 +694,112 @@ describe('catalogStoreSpec', () => {
       const store = sqliteMirrorStore(catalogStoreSpec(join(dir, 'fresh.sqlite')));
       try {
         expect(await columnNames(store)).toContain('translators_folded');
+        expect(await columnNames(store)).toContain('editors_folded');
         const db = await store.raw();
-        expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 8 }]);
+        expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 9 }]);
         expect(await updateTrigger(store)).toHaveLength(1);
         await store.applyBatch([rowFromBook(parse(1399))], []);
         const { rows } = await store.query({ limit: 1, offset: 0 });
         expect(rows[0]?.translators_folded).toBe('["garnett, constance"]');
       } finally {
         await store.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+    it('migrates v8 to v9 across batches, backfilling editors_folded while leaving edition/series null without discovery partialCoverage (#97, #100)', async () => {
+      const dir = scratch('gutenberg-v9-');
+      const path = join(dir, 'v8.sqlite');
+      const spec = catalogStoreSpec(path);
+      const v8Columns = Object.fromEntries(
+        Object.entries(spec.columns).filter(
+          ([key]) => key !== 'editors_folded' && key !== 'edition' && key !== 'series',
+        ),
+      );
+      const old = sqliteMirrorStore({ ...spec, columns: v8Columns, version: 8, migrations: [] });
+      const baseBook = parse(45304);
+      const stripV9 = (book: Book) => {
+        const row = { ...rowFromBook(book) };
+        delete row.editors_folded;
+        delete row.edition;
+        delete row.series;
+        return row;
+      };
+      const editedRow = stripV9({
+        ...baseBook,
+        editors: [{ name: 'Wharton, Édith', birth_year: 1862, death_year: 1937 }],
+      });
+      const plainRow = stripV9({ ...baseBook, editors: [] });
+      await old.applyBatch(
+        [
+          ...Array.from({ length: 501 }, (_, i) => ({ ...editedRow, id: i + 1 })),
+          { ...plainRow, id: 502 },
+        ],
+        [],
+      );
+      await old.writeState({
+        status: 'complete',
+        completedAt: '2026-11-15T00:00:00.000Z',
+        checkpoint: '2026-11-15T00:00:00.000Z',
+        total: 502,
+      });
+      const before = await old.readState();
+      (await old.raw()).exec(
+        "CREATE TRIGGER assert_v9_fts BEFORE UPDATE OF editors_folded ON books BEGIN SELECT CASE WHEN EXISTS(SELECT 1 FROM sqlite_master WHERE name='books_au') THEN RAISE(ABORT, 'v9 backfill must suspend FTS trigger') END; END;",
+      );
+      await old.close();
+
+      const service = new CatalogMirrorService({
+        gutendexBaseUrl: 'https://catalog.test/books/',
+        gutenbergTextBaseUrl: 'https://mirror.test',
+        mirrorPath: path,
+      });
+      try {
+        const db = await service.mirror.raw();
+        db.exec('DROP TRIGGER assert_v9_fts');
+        expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 9 }]);
+        expect(await service.mirror.store.readState()).toEqual(before);
+        expect(
+          db.prepare('SELECT count(*) AS total, count(editors_folded) AS folded FROM books').get(),
+        ).toEqual({ total: 502, folded: 501 });
+        expect(hasUninspectedRdf(db)).toBe(false);
+        expect(hasUninspectedBookDetails(db)).toBe(true);
+        expect(
+          db.prepare('EXPLAIN QUERY PLAN SELECT id FROM books WHERE series IS NULL LIMIT 1').all(),
+        ).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              detail: expect.stringContaining('books_uninspected_series'),
+            }),
+          ]),
+        );
+
+        const found = await service.searchBooks({ editor: 'edith wharton' });
+        expect(found.total).toBe(501);
+        expect(found.partialCoverage).toBeUndefined();
+        expect(found.books[0]?.edition).toBeNull();
+        expect(found.books[0]?.series).toBeNull();
+
+        const [unmodified] = await service.getBooks([502]);
+        expect(unmodified?.editors).toEqual([]);
+        expect(unmodified?.edition).toBeNull();
+        expect(unmodified?.series).toBeNull();
+        expect((await service.mirror.store.integrityCheck()).ok).toBe(true);
+
+        await service.mirror.store.applyBatch(
+          [rowFromBook(parse(1209)), rowFromBook(parse(22541))],
+          [],
+        );
+        const [b1209, b22541] = await service.getBooks([1209, 22541]);
+        expect(b1209).toMatchObject({
+          edition: '(See also #1323, a slightly different version with footnotes)',
+          series: [],
+        });
+        expect(b22541).toMatchObject({
+          edition: null,
+          series: ['The Stainless Steel Rat Produced from Astounding Science Fiction April 1960.'],
+        });
+      } finally {
+        await service.close();
         rmSync(dir, { recursive: true, force: true });
       }
     });

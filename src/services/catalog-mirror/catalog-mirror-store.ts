@@ -48,16 +48,28 @@ const RDF_METADATA_COLUMNS = {
   contents_folded: 'TEXT',
   contributors: 'TEXT',
   contributors_folded: 'TEXT',
+  edition: 'TEXT',
   lcc: 'TEXT',
   reading_ease: 'TEXT',
   release_date: 'TEXT',
+  series: 'TEXT',
   source_imprint: 'TEXT',
 } as const;
 
-/** SQL NULL means the row predates RDF metadata inspection. Serialized empty lists are covered. */
+/** SQL NULL means the row predates discovery RDF metadata inspection. Serialized empty lists are covered. */
 export function hasUninspectedRdf(db: SqliteHandle): boolean {
+  return db.prepare('SELECT id FROM books WHERE author_aliases IS NULL LIMIT 1').get() != null;
+}
+
+/**
+ * Whether any row lacks RDF detail fields added in v6 (`author_aliases`) or v9 (`series`).
+ * Used by `harvest` so `mirror refresh` repairs migrated rows even at an unchanged checkpoint,
+ * without triggering discovery `partialCoverage` notices for detail-only fields.
+ */
+export function hasUninspectedBookDetails(db: SqliteHandle): boolean {
   return (
-    db.prepare('SELECT id FROM books WHERE author_aliases IS NULL LIMIT 1').get() !== undefined
+    hasUninspectedRdf(db) ||
+    db.prepare('SELECT id FROM books WHERE series IS NULL LIMIT 1').get() != null
   );
 }
 
@@ -86,6 +98,8 @@ export interface CatalogBookRow
   download_count: number;
   /** JSON `Person[]`. */
   editors: string;
+  /** JSON folded names; `[]` or, on a row the v9 backfill skipped, null: neither matches. */
+  editors_folded?: string | null;
   /** JSON `Record<string, string>` of MIME type → URL. */
   formats: string;
   /** 1 for Text records with a UTF-8 plain-text format, else 0. */
@@ -125,7 +139,7 @@ export function catalogStoreSpec(path: string): SqliteMirrorStoreSpec {
     path,
     table: CATALOG_TABLE,
     primaryKey: 'id',
-    version: 8,
+    version: 9,
     migrations: [
       {
         version: 2,
@@ -363,6 +377,49 @@ export function catalogStoreSpec(path: string): SqliteMirrorStoreSpec {
           if (updateTrigger) db.exec(updateTrigger);
         },
       },
+      {
+        version: 9,
+        up(db) {
+          /**
+           * Add `editors_folded`, `edition`, and `series`. Backfill `editors_folded`
+           * from stored `editors` in 500-row batches with the FTS UPDATE trigger
+           * suspended (identical to v4 `translators_folded`); `edition` and `series`
+           * stay NULL until the next harvest inspects the RDF.
+           */
+          const updateTrigger = db
+            .prepare<{ sql: string }>(
+              "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='books_au'",
+            )
+            .get()?.sql;
+          if (updateTrigger) db.exec('DROP TRIGGER books_au');
+          const existing = new Set(
+            db
+              .prepare<{ name: string }>('PRAGMA table_info(books)')
+              .all()
+              .map(({ name }) => name),
+          );
+          for (const name of ['editors_folded', 'edition', 'series'] as const) {
+            if (!existing.has(name)) db.exec(`ALTER TABLE books ADD COLUMN ${name} TEXT`);
+          }
+          const read = db.prepare<Pick<CatalogBookRow, 'id' | 'editors'>>(
+            "SELECT id, editors FROM books WHERE id > ? AND editors <> '[]' ORDER BY id LIMIT 500",
+          );
+          const write = db.prepare('UPDATE books SET editors_folded=? WHERE id=?');
+          let after = 0;
+          for (;;) {
+            const rows = read.all(after);
+            if (rows.length === 0) break;
+            for (const row of rows) {
+              write.run(foldedNames(JSON.parse(row.editors) as Person[]), row.id);
+              after = row.id;
+            }
+          }
+          if (updateTrigger) db.exec(updateTrigger);
+          db.exec(
+            'CREATE INDEX IF NOT EXISTS books_uninspected_series ON books(id) WHERE series IS NULL',
+          );
+        },
+      },
     ],
     columns: {
       id: 'INTEGER',
@@ -372,6 +429,7 @@ export function catalogStoreSpec(path: string): SqliteMirrorStoreSpec {
       subjects_folded: 'TEXT',
       bookshelves_folded: 'TEXT',
       translators_folded: 'TEXT',
+      editors_folded: 'TEXT',
       authors: 'TEXT NOT NULL',
       translators: 'TEXT NOT NULL',
       editors: 'TEXT NOT NULL',
@@ -432,9 +490,11 @@ export function rowFromBook(book: Book): CatalogBookRow {
   const birth = lifespanRange(book.authors, 'birth_year');
   const death = lifespanRange(book.authors, 'death_year');
   const aliases = book.authors.map((author) => author.aliases);
+  const editors = book.editors ?? [];
   return {
     ...foldedFields(book.title, book.authors, book.subjects, book.bookshelves),
     translators_folded: foldedNames(book.translators),
+    editors_folded: foldedNames(editors),
     id: book.id,
     title: book.title,
     authors: JSON.stringify(
@@ -453,12 +513,14 @@ export function rowFromBook(book: Book): CatalogBookRow {
     contents_folded: book.contents === null ? null : foldCatalogPhrase(book.contents),
     contributors: nullableJson(book.contributors),
     contributors_folded: book.contributors === null ? null : foldedNames(book.contributors),
+    edition: book.edition,
     lcc: nullableJson(book.lcc),
     reading_ease: book.reading_ease,
     release_date: book.release_date,
+    series: nullableJson(book.series),
     source_imprint: book.source_imprint,
     translators: JSON.stringify(book.translators),
-    editors: JSON.stringify(book.editors),
+    editors: JSON.stringify(editors),
     subjects: JSON.stringify(book.subjects),
     bookshelves: JSON.stringify(book.bookshelves),
     languages: JSON.stringify(book.languages),
@@ -511,9 +573,11 @@ export function bookFromRow(row: MirrorRow): Book {
     alternative_titles: parseNullableJson<string[]>(row.alternative_titles),
     contents: typeof row.contents === 'string' ? row.contents : null,
     contributors: parseNullableJson<Contributor[]>(row.contributors),
+    edition: typeof row.edition === 'string' ? row.edition : null,
     lcc: parseNullableJson<string[]>(row.lcc),
     reading_ease: typeof row.reading_ease === 'string' ? row.reading_ease : null,
     release_date: typeof row.release_date === 'string' ? row.release_date : null,
+    series: parseNullableJson<string[]>(row.series),
     source_imprint: typeof row.source_imprint === 'string' ? row.source_imprint : null,
     translators: parseJson<Person[]>(row.translators),
     editors: parseJson<Person[]>(row.editors),

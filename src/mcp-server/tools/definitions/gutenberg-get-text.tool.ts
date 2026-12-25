@@ -57,7 +57,7 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
       .boolean()
       .optional()
       .describe(
-        `With a nonblank find, return up to ${MATCH_PAGE_SIZE} non-overlapping match offsets from the requested offset, including the first match. When offsetsTruncated is true, repeat the same find and whole_words with all_matches: true and offset = match.nextOffset. laterMatches still counts every occurrence after the first match in this search. Ignored on an ordinary read.`,
+        `With a nonblank find, return up to ${MATCH_PAGE_SIZE} non-overlapping match offsets in match.offsets and the surrounding stored line for each in match.contexts (cut to at most 80 UTF-16 code units per side). When offsetsTruncated is true, repeat the same find and whole_words with all_matches: true and offset = match.nextOffset. laterMatches still counts every occurrence after the first match in this search. Ignored on an ordinary read.`,
       ),
     whole_words: z
       .boolean()
@@ -148,6 +148,12 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
           .optional()
           .describe(
             `Up to ${MATCH_PAGE_SIZE} non-overlapping match starts, in order from match.offset. Present only with all_matches and a nonblank find.`,
+          ),
+        contexts: z
+          .array(z.string())
+          .optional()
+          .describe(
+            'Stored text from the start of the line where each match in offsets begins to the end of the line where it ends, cut to at most 80 UTF-16 code units on each side of the match without splitting a character. Same order as offsets; present whenever offsets is.',
           ),
         offsetsTruncated: z
           .boolean()
@@ -387,9 +393,26 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
       `Requested limit: ${result.requestedLimit.toLocaleString()} | Applied limit: ${result.appliedLimit.toLocaleString()} | Text last updated: ${result.textUpdated ?? 'Not available'} | Copyright: ${copyrightLabel}`,
     );
     lines.push('');
+    const fenceFor = (text: string) => {
+      let longestRun = 0;
+      let run = 0;
+      for (const character of text) {
+        run = character === '`' ? run + 1 : 0;
+        longestRun = Math.max(longestRun, run);
+      }
+      return '`'.repeat(Math.max(3, longestRun + 1));
+    };
     if (result.match) {
-      const { offset, length, laterMatches, offsets, offsetsTruncated, nextOffset, wholeWords } =
-        result.match;
+      const {
+        offset,
+        length,
+        laterMatches,
+        offsets,
+        contexts,
+        offsetsTruncated,
+        nextOffset,
+        wholeWords,
+      } = result.match;
       const page = offsets
         ? ` | Offsets: [${offsets.join(', ')}] | Offsets truncated: ${offsetsTruncated}`
         : '';
@@ -398,15 +421,16 @@ export const gutenbergGetText = tool('gutenberg_get_text', {
       lines.push(
         `**Match:** offset ${offset.toLocaleString()} | length ${length.toLocaleString()} | ${laterMatches.toLocaleString()} later${page}${continuation}${rule}`,
       );
+      if (offsets && contexts) {
+        const contextBody = offsets
+          .map((pos, index) => `${pos}: ${contexts[index] ?? ''}`)
+          .join('\n');
+        const ctxFence = fenceFor(contextBody);
+        lines.push(`${ctxFence}text\n${contextBody}\n${ctxFence}`);
+      }
       lines.push('');
     }
-    let longestRun = 0;
-    let run = 0;
-    for (const character of result.text) {
-      run = character === '`' ? run + 1 : 0;
-      longestRun = Math.max(longestRun, run);
-    }
-    const fence = '`'.repeat(Math.max(3, longestRun + 1));
+    const fence = fenceFor(result.text);
     lines.push(`${fence}text\n${result.text}\n${fence}`);
     lines.push('');
     lines.push('---');

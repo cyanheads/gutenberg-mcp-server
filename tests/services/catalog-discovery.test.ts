@@ -45,8 +45,10 @@ const fixture = (id: number, overrides: Partial<Book> = {}): Book => ({
   alternative_titles: null,
   contributors: null,
   contents: null,
+  edition: null,
   release_date: null,
   reading_ease: null,
+  series: null,
   source_imprint: null,
   lcc: null,
   formats: { 'text/plain; charset=utf-8': 'https://mirror.test/book.txt' },
@@ -640,25 +642,29 @@ describe('complete mirror discovery', () => {
     expect(contentText(browseStraight)).toContain('Three hundred Aesop’s “Fables”');
     expect(contentText(browseCurly)).toContain('Three hundred Aesop’s “Fables”');
 
-    // Guillemets, primes, and Hawaiian okina stay literal.
+    // Guillemets, primes, and Hawaiian okina stay literal (not folded to ASCII quotes):
+    // on topic (literal phrase, no #95 word-end trimming) straight quotes never match them,
+    // and on query #95 trims surrounding " directly and only retries ' after an empty pass 1.
     expect(
       bookIds(await runToolContract(gutenbergSearchBooks, { query: '«educacao»', ids: [72] })),
     ).toEqual([72]);
     expect(
-      bookIds(await runToolContract(gutenbergSearchBooks, { query: '"educacao"', ids: [72] })),
+      bookIds(await runToolContract(gutenbergSearchBooks, { topic: '"educacao"', ids: [72] })),
     ).toEqual([]);
     expect(
       bookIds(await runToolContract(gutenbergSearchBooks, { query: '5′', ids: [72] })),
     ).toEqual([72]);
-    expect(
-      bookIds(await runToolContract(gutenbergSearchBooks, { query: "5'", ids: [72] })),
-    ).toEqual([]);
+    const primeRetry = await runToolContract(gutenbergSearchBooks, { query: "5'", ids: [72] });
+    expect(bookIds(primeRetry)).toEqual([72]);
+    expect(primeRetry.structuredContent).toMatchObject({ effectiveCriteria: { query: '5' } });
+    expect(noticeOf(primeRetry)).toContain("?, !, and '");
     expect(
       bookIds(await runToolContract(gutenbergSearchBooks, { query: 'ʻabdu', ids: [72] })),
     ).toEqual([72]);
-    expect(
-      bookIds(await runToolContract(gutenbergSearchBooks, { query: "'abdu", ids: [72] })),
-    ).toEqual([]);
+    const okinaRetry = await runToolContract(gutenbergSearchBooks, { query: "'abdu", ids: [72] });
+    expect(bookIds(okinaRetry)).toEqual([72]);
+    expect(okinaRetry.structuredContent).toMatchObject({ effectiveCriteria: { query: 'abdu' } });
+    expect(noticeOf(okinaRetry)).toContain("?, !, and '");
   });
 
   it('matches unspaced initials, hyphenated terms, dashes, and combined forms across mirror filters', async () => {
@@ -1941,5 +1947,223 @@ describe('translator filter', () => {
     expect(continuation.arguments).not.toHaveProperty('translator');
     const next = await runToolContract(gutenbergSearchBooks, continuation.arguments);
     expect(next.isError).toBeFalsy();
+  });
+});
+
+describe('initial-run phrases, word-boundary phrases, punctuation trimming, and editor filter (#94, #95, #97, #99)', () => {
+  beforeEach(async () => {
+    await seed([
+      fixture(18292, {
+        title: 'S.O.S. Stand to!',
+        authors: [person('Grant, Reginald', null, null)],
+      }),
+      fixture(25085, {
+        title: 'The Stars and Stripes, Vol. 1, No. 1',
+        authors: [person('United States. Army. Mrs.', null, null)],
+      }),
+      fixture(14353, {
+        title: 'The Poems of Jonathan Swift, D.D., Volume 1',
+        authors: [person('Swift, Jonathan', 1667, 1745)],
+      }),
+      fixture(14354, {
+        title: 'Notes of Ed. D. and Other Essays',
+        authors: [person('Smith, Richard.', null, null)],
+      }),
+      fixture(1245, {
+        title: 'Night and Day',
+        authors: [person('Woolf, Virginia', 1882, 1941)],
+        subjects: ['Night and Day -- Fiction'],
+        contents: 'Chapter 1: Night and Day',
+      }),
+      fixture(1246, {
+        title: 'Night and Day: (D-Day) Chronicle',
+        authors: [person('Author, Test', null, null)],
+        subjects: ['History -- D-Day'],
+        contents: 'Night and Day\nPart II: D-Day',
+      }),
+      fixture(84, {
+        title: 'Frankenstein; or, the modern prometheus',
+        authors: [person('Shelley, Mary Wollstonecraft', 1797, 1851)],
+      }),
+      fixture(35205, { title: 'Who?', authors: [person('Kent, Elizabeth', null, null)] }),
+      fixture(35206, { title: 'Who Was There', authors: [person('Anon', null, null)] }),
+      fixture(27669, { title: '!!!', authors: [person('Hepworth, George H.', null, null)] }),
+      fixture(1342, {
+        title: 'Pride and Prejudice',
+        authors: [person('Austen, Jane', 1775, 1817)],
+      }),
+      fixture(78106, {
+        title: 'Things near & far',
+        authors: [person('Machen, Arthur', null, null)],
+      }),
+      fixture(57584, {
+        title: 'The Book of the Homeless',
+        authors: [],
+        editors: [person('Wharton, Edith', 1862, 1937), person('James, Henry', 1843, 1916)],
+        contributors: [
+          { name: 'Rackham, Arthur', role: 'Illustrator', birth_year: 1867, death_year: 1939 },
+        ],
+        translators: [person('Jowett, Benjamin', 1817, 1893)],
+      }),
+    ]);
+  });
+
+  it('keeps initial runs as one phrase and starts phrase terms at word boundaries across all filters (#94)', async () => {
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, { query: 'S.O.S.' }))).toEqual([
+      18292,
+    ]);
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, { query: 'S. O. S.' }))).toEqual([
+      18292,
+    ]);
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, { query: 'D.D.' }))).toEqual([
+      14353,
+    ]);
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, { query: 'D. D.' }))).toEqual([
+      14353,
+    ]);
+    // Matches the second occurrence at a word boundary even when "and day" appears earlier in the same string!
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, { query: 'D-Day' }))).toEqual([
+      1246,
+    ]);
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, { topic: 'D-Day' }))).toEqual([
+      1246,
+    ]);
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, { contents: 'D-Day' }))).toEqual([
+      1246,
+    ]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: 'D-Day', ids: [1245] })),
+    ).toEqual([]);
+  });
+
+  it('ignores surrounding , ; : " ( ) [ ] and standalone & when other words remain, preserving lone punctuation (#95)', async () => {
+    expect(
+      bookIds(
+        await runToolContract(gutenbergSearchBooks, {
+          query: 'Frankenstein, or the Modern Prometheus',
+        }),
+      ),
+    ).toEqual([84]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: '“Frankenstein” (Shelley)' })),
+    ).toEqual([84]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: 'Pride & Prejudice' })),
+    ).toEqual([1342]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: '&', ids: [78106, 1342] })),
+    ).toEqual([78106]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: '!!!', ids: [27669, 84] })),
+    ).toEqual([27669]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { contributor: 'Rackham, Arthur,' })),
+    ).toEqual([57584]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { translator: 'Jowett, Benjamin,' })),
+    ).toEqual([57584]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { editor: '(Wharton, Edith)' })),
+    ).toEqual([57584]);
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, { query: '(S.O.S.)' }))).toEqual([
+      18292,
+    ]);
+  });
+
+  it("keeps ? ! ' when pass 1 matches and retries once on empty with echoed effectiveCriteria and notice (#95)", async () => {
+    // Pass 1 matches Who? -> must NOT broaden to "Who Was There" (35206).
+    const exact = await runToolContract(gutenbergSearchBooks, { query: 'Who?' });
+    expect(bookIds(exact)).toEqual([35205]);
+    expect(noticeOf(exact)).toBeUndefined();
+    expect(exact.structuredContent).toMatchObject({ effectiveCriteria: { query: 'Who?' } });
+
+    // Pass 1 matches 0 -> retry strips ? and finds Frankenstein (84), updating effectiveCriteria and notice.
+    const retried = await runToolContract(gutenbergSearchBooks, { query: 'Frankenstein?' });
+    expect(bookIds(retried)).toEqual([84]);
+    expect(retried.structuredContent).toMatchObject({
+      effectiveCriteria: { query: 'Frankenstein' },
+    });
+    expect(noticeOf(retried)).toContain("?, !, and '");
+    expect(contentText(retried)).toContain('"query":"Frankenstein"');
+    expect(contentText(retried)).toContain("?, !, and '");
+
+    // Same choice on page 2 -> page_out_of_range (total is 1, consistent with page 1).
+    const page2 = await runToolContract(gutenbergSearchBooks, { query: 'Frankenstein?', page: 2 });
+    expect(page2.structuredContent).toMatchObject({
+      error: { data: { reason: 'page_out_of_range' } },
+    });
+
+    // Only punctuation -> must NOT retry into an unfiltered search.
+    const onlyPunct = await runToolContract(gutenbergSearchBooks, { query: '???' });
+    expect(bookIds(onlyPunct)).toEqual([]);
+    expect(onlyPunct.structuredContent).toMatchObject({ effectiveCriteria: { query: '???' } });
+    expect(noticeOf(onlyPunct)).not.toContain("?, !, and '");
+
+    // Retry that still yields 0 keeps original effectiveCriteria and normal empty notice.
+    const stillEmpty = await runToolContract(gutenbergSearchBooks, {
+      query: 'Frankenstein?',
+      languages: ['zz'],
+    });
+    expect(bookIds(stillEmpty)).toEqual([]);
+    expect(stillEmpty.structuredContent).toMatchObject({
+      effectiveCriteria: { query: 'Frankenstein?' },
+    });
+    expect(noticeOf(stillEmpty)).not.toContain("?, !, and '");
+  });
+
+  it('filters by editor across multiple editors, echoes criteria, and declines on missing mirror (#97)', async () => {
+    const found = await runToolContract(gutenbergSearchBooks, { editor: 'wharton james' });
+    expect(bookIds(found)).toEqual([57584]);
+    expect(found.structuredContent).toMatchObject({
+      effectiveCriteria: { editor: 'wharton james' },
+      books: [
+        expect.objectContaining({
+          id: 57584,
+          editors: [
+            { name: 'Wharton, Edith', birth_year: 1862, death_year: 1937 },
+            { name: 'James, Henry', birth_year: 1843, death_year: 1916 },
+          ],
+        }),
+      ],
+    });
+    expect(contentText(found)).toContain(
+      'Editors: Wharton, Edith (1862–1937), James, Henry (1843–1916)',
+    );
+
+    const empty = await runToolContract(gutenbergSearchBooks, { editor: 'nobody' });
+    expect(bookIds(empty)).toEqual([]);
+    expect(noticeOf(empty)).toContain('editor');
+
+    const unsearchable = await runToolContract(gutenbergSearchBooks, { editor: '---' });
+    expect(unsearchable.structuredContent).toMatchObject({
+      error: { data: { reason: 'unsearchable_filter', filter: 'editor' } },
+    });
+
+    vi.spyOn(mirror, 'ready').mockResolvedValue(false);
+    const noMirror = await runToolContract(gutenbergSearchBooks, { editor: 'wharton' });
+    expect(noMirror.structuredContent).toMatchObject({
+      error: { data: { reason: 'filter_requires_mirror', filter: 'editor' } },
+    });
+    expect(http.calls).toHaveLength(0);
+
+    const rejectedBrowse = await runToolContract(gutenbergBrowsePopular, {
+      // @ts-expect-error editor is search-only.
+      editor: 'wharton',
+    });
+    expect(rejectedBrowse.structuredContent).toMatchObject({ error: { code: -32602 } });
+  });
+
+  it('lists catalog media types in the empty-result notice on both search and browse when none match (#99)', async () => {
+    const searchEmpty = await runToolContract(gutenbergSearchBooks, { media_type: ['Audio'] });
+    expect(bookIds(searchEmpty)).toEqual([]);
+    expect(noticeOf(searchEmpty)).toContain(
+      'Catalog media types are Text, Sound, Dataset, Image, MovingImage, Collection and StillImage.',
+    );
+
+    const browseEmpty = await runToolContract(gutenbergBrowsePopular, { media_type: ['Audio'] });
+    expect(bookIds(browseEmpty)).toEqual([]);
+    expect(noticeOf(browseEmpty)).toContain(
+      'Catalog media types are Text, Sound, Dataset, Image, MovingImage, Collection and StillImage.',
+    );
   });
 });

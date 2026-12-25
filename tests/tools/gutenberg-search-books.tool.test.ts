@@ -402,6 +402,8 @@ describe('gutenbergSearchBooks', () => {
             id: 1342,
             title: 'Pride and Prejudice',
             authors: [{ name: 'Austen, Jane', birth_year: 1775, death_year: 1817 }],
+            translators: [],
+            editors: [],
             languages: ['en'],
             subjects: ['Fiction'],
             download_count: 75000,
@@ -445,6 +447,8 @@ describe('gutenbergSearchBooks', () => {
             id: 1342,
             title: 'Pride and Prejudice',
             authors: [{ name: 'Austen, Jane', birth_year: 1775, death_year: 1817 }],
+            translators: [],
+            editors: [],
             languages: ['en'],
             subjects,
             download_count: 75000,
@@ -476,6 +480,8 @@ describe('gutenbergSearchBooks', () => {
             id: 1,
             title: 'Book',
             authors: [],
+            translators: [],
+            editors: [],
             languages: ['en'],
             subjects: [],
             download_count: 1,
@@ -505,6 +511,8 @@ describe('gutenbergSearchBooks', () => {
             id: 12345,
             title: 'Unclassified Work',
             authors: [{ name: 'Anonymous', birth_year: null, death_year: null }],
+            translators: [],
+            editors: [],
             languages: ['en'],
             subjects: [],
             download_count: 12,
@@ -531,6 +539,8 @@ describe('gutenbergSearchBooks', () => {
             id: 1,
             title: 'Classified',
             authors: [],
+            translators: [],
+            editors: [],
             languages: ['en'],
             subjects: ['Fiction'],
             download_count: 5,
@@ -543,6 +553,8 @@ describe('gutenbergSearchBooks', () => {
             id: 2,
             title: 'Unclassified',
             authors: [],
+            translators: [],
+            editors: [],
             languages: ['en'],
             subjects: [],
             download_count: 4,
@@ -572,6 +584,8 @@ describe('gutenbergSearchBooks', () => {
             id: 999,
             title: 'Unknown Author Work',
             authors: [{ name: 'Anonymous', birth_year: null, death_year: null }],
+            translators: [],
+            editors: [],
             languages: ['en'],
             subjects: [],
             download_count: 10,
@@ -614,6 +628,51 @@ describe('gutenbergSearchBooks — subject-free results', () => {
     expect(structured.books[0]?.subjects).toEqual([]);
     expect(text).toContain('Subjects: None');
   });
+
+  it('returns translators and editors on rows, distinguishing empty from null live editors (#96)', async () => {
+    mockGutendexService.searchBooks.mockResolvedValue({
+      source: 'live',
+      catalogAsOf: null,
+      books: [
+        {
+          ...mockBook,
+          id: 57584,
+          authors: [],
+          translators: [{ name: 'Pope, Alexander', birth_year: 1688, death_year: 1744 }],
+          editors: [{ name: ACTIVE_MARKDOWN, birth_year: 1862, death_year: 1937 }],
+        },
+        {
+          ...mockBook,
+          id: 6130,
+          translators: [],
+          editors: null,
+        },
+      ],
+      totalCount: 2,
+      hasMore: false,
+      page: 1,
+    });
+    const result = await runToolContract(gutenbergSearchBooks, { query: 'iliad' });
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as {
+      books: { translators: unknown[]; editors: unknown[] | null }[];
+    };
+    expect(structured.books[0]?.translators).toEqual([
+      { name: 'Pope, Alexander', birth_year: 1688, death_year: 1744 },
+    ]);
+    expect(structured.books[0]?.editors).toEqual([
+      { name: ACTIVE_MARKDOWN, birth_year: 1862, death_year: 1937 },
+    ]);
+    expect(structured.books[1]?.editors).toBeNull();
+    const rendered = readBack(contentText(result)).text;
+    expect(rendered).toContain(
+      `Translators: Pope, Alexander (1688–1744) | Editors: ${ACTIVE_MARKDOWN} (1862–1937)`,
+    );
+    expect(rendered).toContain('Translators: None | Editors: Not available');
+    expect(gutenbergSearchBooks.input.shape.translator.description).not.toContain(
+      'omit translators',
+    );
+  });
 });
 
 // ── Catalog outage contract (#12) ────────────────────────────────────────────
@@ -631,6 +690,8 @@ describe('gutenbergSearchBooks — content[] reads back as structuredContent', (
     id: 1342,
     title: 'Pride and Prejudice',
     authors: [{ name: 'Austen, Jane', birth_year: 1775, death_year: 1817 }],
+    translators: [],
+    editors: [],
     languages: ['en'],
     subjects: ['Love stories -- Fiction'],
     download_count: 75000,
@@ -652,11 +713,19 @@ describe('gutenbergSearchBooks — content[] reads back as structuredContent', (
 
   /** The rows a reader should get, written from the raw values instead of from format(). */
   function wantRows(books: Row[]): string {
+    const formatPerson = (p: Row['authors'][number]) =>
+      p.birth_year != null || p.death_year != null
+        ? `${p.name} (${p.birth_year ?? '?'}–${p.death_year ?? '?'})`
+        : p.name;
+    const formatPeople = (list: Row['translators']) =>
+      list.length > 0 ? list.map(formatPerson).join(', ') : 'None';
     const lines = books.flatMap((book) => {
-      const authors = book.authors.map((a) => `${a.name} (${a.birth_year ?? '?'}–${a.death_year})`);
+      const authors = book.authors.map(formatPerson);
+      const editors = book.editors === null ? 'Not available' : formatPeople(book.editors);
       return [
         `[${book.id}] ${book.title}`,
         `Authors: ${authors.join(', ') || 'Unknown'} | Lang: ${book.languages.join(', ')} | Downloads in the last 30 days (source snapshot): ${book.download_count.toLocaleString()} | Plain text: Yes | Readable: Yes`,
+        `Translators: ${formatPeople(book.translators)} | Editors: ${editors}`,
         `Subjects: ${book.subjects.join('; ') || 'None'}`,
         `Media: ${book.media_type} | LCC: ${book.lcc === null ? 'Not available' : book.lcc.join('; ') || 'None'}`,
       ];

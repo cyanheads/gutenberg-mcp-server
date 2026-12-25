@@ -80,7 +80,10 @@ export interface Book {
   contributors: Contributor[] | null;
   copyright: boolean | null;
   download_count: number;
-  editors: Person[];
+  /** Catalog edition statement (`pgterms:marc250`), cleaned like `source_imprint`, or null. */
+  edition: string | null;
+  /** Null when an older live Gutendex response omits the field; mirror and RDF always supply a list. */
+  editors: Person[] | null;
   formats: Record<string, string>;
   /** True when media_type is "Text" and a UTF-8 text/plain format is available. */
   has_plain_text: boolean;
@@ -92,6 +95,8 @@ export interface Book {
   media_type: string;
   reading_ease: string | null;
   release_date: string | null;
+  /** Catalog series statements (`pgterms:marc440`) in document order; [] when none, null when unavailable. */
+  series: string[] | null;
   source_imprint: string | null;
   /** Direct RDF bibliographic notes; null when the source did not supply them. */
   source_notes: string[] | null;
@@ -115,6 +120,8 @@ export interface SearchParams {
   /** Mirror-only: all words match contributor names. */
   contributor?: string | undefined;
   copyright?: ('true' | 'false' | 'null')[] | undefined;
+  /** Mirror-only: all words match editor names. */
+  editor?: string | undefined;
   ids?: number[] | undefined;
   languages?: string[] | undefined;
   /** Mirror-only: literal Library of Congress Classification prefixes. */
@@ -195,33 +202,155 @@ export function foldCatalogText(value: string): string {
   return collapseSpaces(spaced, ascii);
 }
 
+/** Curly quotes folded ahead of punctuation trimming so `“word”` and `‘Tis` match straight forms. */
+const CURLY_QUOTES_RE = /[\u2018\u2019\u201c\u201d]/g;
+const CURLY_QUOTE_MAP: Record<string, string> = {
+  '\u2018': "'",
+  '\u2019': "'",
+  '\u201c': '"',
+  '\u201d': '"',
+};
+const ALWAYS_TRIM_CHARS = new Set([',', ';', ':', '"', '(', ')', '[', ']']);
+const SENTENCE_TRIM_CHARS = new Set(['?', '!', "'"]);
+const RETRY_TRIM_CHARS = new Set([...ALWAYS_TRIM_CHARS, ...SENTENCE_TRIM_CHARS]);
+const INITIAL_SEP_END_CHARS = new Set([',', ';', ':', ')', ']']);
+const STARTS_WITH_INITIAL_RE = /^\p{L}\./u;
+const SINGLE_LETTER_TOKEN_RE = /^\p{L}[^\p{L}\p{Nd}]*$/u;
+const ENDS_WITH_INITIAL_RE = /(?:^|[^\p{L}\p{Nd}])\p{L}\.$/u;
+const INITIAL_RUN_RE = /^(?:\p{L}\. )*\p{L}\.$/u;
+
+function foldCurlyQuotes(value: string): string {
+  return CURLY_QUOTES_RE.test(value)
+    ? value.replace(CURLY_QUOTES_RE, (ch) => CURLY_QUOTE_MAP[ch] ?? ch)
+    : value;
+}
+
+/** Two-pointer outer character trim — O(N) with zero regex backtracking. */
+function trimOuterChars(value: string, chars: ReadonlySet<string>): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && chars.has(value.charAt(start))) start += 1;
+  while (end > start && chars.has(value.charAt(end - 1))) end -= 1;
+  return start === 0 && end === value.length ? value : value.slice(start, end);
+}
+
 /**
- * Split a catalog search filter into distinct folded terms: whitespace separates words,
- * unspaced initials split at the inserted boundary so `H.G.Wells` matches `"Wells, H. G."`,
- * and dash-joined words stay together as one trimmed phrase term.
+ * Split one folded word that contained `.` into terms: keep a run of initials together
+ * as one phrase (`s. o. s.`, `s. o. s.!`, `h. g.`, `j. k.`), splitting only between an
+ * initial run and an attached multi-letter word (`h. g. wells` → `["h. g.", "wells"]`).
+ */
+function splitInitialWord(collapsed: string): string[] {
+  const parts = collapsed.split(' ');
+  if (parts.length <= 1) return collapsed ? [collapsed] : [];
+  const out: string[] = [];
+  let start = 0;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const current = parts[i] ?? '';
+    const next = parts[i + 1] ?? '';
+    const nextIsWord = !STARTS_WITH_INITIAL_RE.test(next) && !SINGLE_LETTER_TOKEN_RE.test(next);
+    if (ENDS_WITH_INITIAL_RE.test(current) && nextIsWord) {
+      out.push(parts.slice(start, i + 1).join(' '));
+      start = i + 1;
+    }
+  }
+  out.push(parts.slice(start).join(' '));
+  return out;
+}
+
+/**
+ * Split a catalog word filter into distinct folded terms for mirror matching:
+ * - Always ignores `, ; : " ( ) [ ]` at either end of a word after folding curly quotes,
+ *   and drops words made only of those characters or `&` when another searchable word remains.
+ * - Keeps a run of initials (unspaced or spaced) as one phrase term (`s. o. s.`, `d. d.`,
+ *   `h. g.`), splitting only between an initial run and an attached multi-letter word
+ *   (`H.G.Wells` → `["h. g.", "wells"]`).
+ * - Keeps dash-joined words together as one phrase term (`d-day` → `["d day"]`).
  */
 export function foldCatalogTerms(text: string): string[] {
-  const terms = new Set<string>();
-  for (const word of text.split(/\s+/u)) {
-    if (!word) continue;
+  const rawWords = text.split(/\s+/u).filter(Boolean);
+  if (rawWords.length === 0) return [];
+
+  const trimmedEntries: { word: string; endsInitialRun: boolean }[] = [];
+  for (const raw of rawWords) {
+    const quoted = foldCurlyQuotes(raw);
+    const trimmed = trimOuterChars(quoted, ALWAYS_TRIM_CHARS);
+    if (!trimmed || trimmed === '&') continue;
+    if (foldCatalogText(trimmed).trim() === '') continue;
+    const lastChar = quoted.charAt(quoted.length - 1);
+    trimmedEntries.push({ word: trimmed, endsInitialRun: INITIAL_SEP_END_CHARS.has(lastChar) });
+  }
+
+  const entries =
+    trimmedEntries.length > 0
+      ? trimmedEntries
+      : rawWords.map((raw) => ({ word: foldCurlyQuotes(raw), endsInitialRun: false }));
+
+  const sequence: { term: string; mergeable: boolean }[] = [];
+  for (const { word, endsInitialRun } of entries) {
     const { base, ascii } = foldCatalogBase(word);
+    let pieces: string[];
     if (!base.includes('.')) {
       const piece = collapseSpaces(base, ascii).trim();
-      if (piece) terms.add(piece);
-      continue;
+      pieces = piece ? [piece] : [];
+    } else {
+      const spaced = base.replaceAll(
+        ascii ? ASCII_INITIAL_BOUNDARY_RE : INITIAL_BOUNDARY_RE,
+        '$1 ',
+      );
+      const collapsed = collapseSpaces(spaced, ascii).trim();
+      pieces = splitInitialWord(collapsed);
     }
-    const boundaryRe = ascii ? ASCII_INITIAL_BOUNDARY_RE : INITIAL_BOUNDARY_RE;
-    let start = 0;
-    for (const match of base.matchAll(boundaryRe)) {
-      const end = match.index + match[0].length;
-      const piece = collapseSpaces(base.slice(start, end), ascii).trim();
-      if (piece) terms.add(piece);
-      start = end;
+    for (let i = 0; i < pieces.length; i++) {
+      const piece = pieces[i] ?? '';
+      if (!piece) continue;
+      const isInitialRun = INITIAL_RUN_RE.test(piece);
+      const prev = sequence.at(-1);
+      if (isInitialRun && prev?.mergeable && i === 0) {
+        prev.term = `${prev.term} ${piece}`;
+        prev.mergeable = !endsInitialRun && pieces.length === 1;
+      } else {
+        sequence.push({
+          term: piece,
+          mergeable: isInitialRun && !endsInitialRun && i === pieces.length - 1,
+        });
+      }
     }
-    const tail = collapseSpaces(base.slice(start), ascii).trim();
-    if (tail) terms.add(tail);
   }
+
+  const terms = new Set<string>();
+  for (const { term } of sequence) terms.add(term);
   return [...terms];
+}
+
+/**
+ * Strip `?`, `!`, and `'` (including curly `‘ ’`) from both ends of each word (peeling
+ * any outer always-ignored punctuation wrapped around them). Returns the rewritten
+ * filter string when at least one word actually lost `?`, `!`, or `'` AND at least one
+ * searchable word remains; otherwise returns `undefined`.
+ */
+export function stripSentencePunctuationFromWords(text: string): string | undefined {
+  const words = text.split(/\s+/u).filter(Boolean);
+  let changed = false;
+  const kept: string[] = [];
+  for (const raw of words) {
+    const quoted = foldCurlyQuotes(raw);
+    const alwaysTrimmed = trimOuterChars(quoted, ALWAYS_TRIM_CHARS);
+    const retryTrimmed = trimOuterChars(quoted, RETRY_TRIM_CHARS);
+    if (retryTrimmed !== alwaysTrimmed) {
+      changed = true;
+      if (retryTrimmed && retryTrimmed !== '&' && foldCatalogText(retryTrimmed).trim() !== '') {
+        kept.push(retryTrimmed);
+      }
+    } else {
+      kept.push(raw);
+    }
+  }
+  if (!changed) return undefined;
+  const searchable = kept.some((word) => {
+    const trimmed = trimOuterChars(foldCurlyQuotes(word), ALWAYS_TRIM_CHARS);
+    return trimmed !== '' && trimmed !== '&' && foldCatalogText(trimmed).trim() !== '';
+  });
+  return searchable ? kept.join(' ') : undefined;
 }
 
 /** Remove reserved MARC subfields while retaining their bibliographic separators and literal dollars. */
@@ -320,6 +449,7 @@ export function normalizeSearchParams(params: SearchParams): SearchParams {
     author: normalizeWords(params.author),
     contributor: normalizeWords(params.contributor),
     contents: normalizeWords(params.contents),
+    editor: normalizeWords(params.editor),
     query: normalizeWords(params.query),
     translator: normalizeWords(params.translator),
     topic: topic && foldCatalogText(topic).trim() ? topic : undefined,

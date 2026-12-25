@@ -41,3 +41,31 @@ export function renderCatalogList(values: readonly string[] | null): string {
 export function discoveryAuthors(authors: readonly Person[]): Person[] {
   return authors.map(({ name, birth_year, death_year }) => ({ name, birth_year, death_year }));
 }
+
+/** Shared person entry shape for discovery rows (`translators`, `editors`). */
+export const discoveryPersonSchema = z
+  .object({
+    name: z.string().describe('Person name in "Last, First" format.'),
+    birth_year: z.number().nullable().describe('Birth year, or null if unknown.'),
+    death_year: z.number().nullable().describe('Death year, or null if unknown or still living.'),
+  })
+  .describe('Credited person entry.');
+
+/** Render a credited person's name and both lifespan bounds. */
+export function renderPerson(person: Person): string {
+  const name = escapeMarkdownInline(person.name);
+  return person.birth_year === null && person.death_year === null
+    ? name
+    : `${name} (${person.birth_year ?? '?'}–${person.death_year ?? '?'})`;
+}
+
+/** Render a person list for `content[]`, stating empty explicitly as `None`. */
+export function renderPeople(people: readonly Person[]): string {
+  return people.length ? people.map(renderPerson).join(', ') : 'None';
+}
+
+/** Render a nullable person list for `content[]`, distinguishing `null` from `[]`. */
+export function renderNullablePeople(people: readonly Person[] | null): string {
+  if (people === null) return 'Not available';
+  return renderPeople(people);
+}

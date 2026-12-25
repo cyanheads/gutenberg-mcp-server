@@ -122,10 +122,23 @@ const CATALOG_UNAVAILABLE = 'catalog_unavailable';
 /** Contract reason the catalog-backed tools declare for a request the catalog refuses. */
 const CATALOG_REJECTED = 'catalog_rejected';
 const CATALOG_TTL_SECONDS = 3600; // 1 hour
-const MIRROR_ONLY_FILTERS = ['author', 'contributor', 'contents', 'media_type', 'lcc'] as const;
+const MIRROR_ONLY_FILTERS = [
+  'author',
+  'contributor',
+  'editor',
+  'contents',
+  'media_type',
+  'lcc',
+] as const;
 
 type DiscoveryProvenance =
-  | { source: 'mirror'; catalogAsOf: string | null; partialCoverage?: true }
+  | {
+      source: 'mirror';
+      catalogAsOf: string | null;
+      partialCoverage?: true;
+      effectiveParams?: SearchParams;
+      ignoredSentencePunctuation?: true;
+    }
   | { source: 'live'; catalogAsOf: null }
   | { source: 'none'; catalogAsOf?: never };
 
@@ -247,7 +260,7 @@ function normalizeBook(raw: RawBook): Book {
       webpage: null,
     })),
     translators: raw.translators.map(normalizePerson),
-    editors: raw.editors?.map(normalizePerson) ?? [],
+    editors: raw.editors ? raw.editors.map(normalizePerson) : null,
     subjects: raw.subjects,
     bookshelves: raw.bookshelves,
     languages: raw.languages,
@@ -268,8 +281,10 @@ function normalizeBook(raw: RawBook): Book {
     alternative_titles: null,
     contributors: null,
     contents: null,
+    edition: null,
     release_date: null,
     reading_ease: null,
+    series: null,
     source_imprint: null,
     lcc: null,
   };
@@ -483,6 +498,10 @@ export class GutendexService {
         source: 'mirror',
         catalogAsOf: await catalogCheckpoint(mirror, ctx),
         ...(result.partialCoverage && { partialCoverage: result.partialCoverage }),
+        ...(result.ignoredSentencePunctuation && {
+          effectiveParams: result.effectiveParams,
+          ignoredSentencePunctuation: result.ignoredSentencePunctuation,
+        }),
       };
     }
     if (params.translator) {
@@ -682,8 +701,8 @@ export class GutendexService {
       };
     }
 
-    /** Parsed RDF with the current catalog fields; v1 entries lack these fields. */
-    const cacheKey = `gutenberg/book/v2/${id}`;
+    /** Parsed RDF with the current catalog fields; v2 entries lack edition and series. */
+    const cacheKey = `gutenberg/book/v3/${id}`;
     const cached = await ctx.state.get<Book>(cacheKey);
     if (cached) {
       ctx.log.debug('Book cache hit', { id });

@@ -74,9 +74,11 @@ const book: Book = {
   alternative_titles: null,
   contents: null,
   contributors: null,
+  edition: null,
   lcc: null,
   reading_ease: null,
   release_date: null,
+  series: null,
   source_imprint: null,
 };
 
@@ -1831,6 +1833,7 @@ describe('GutenbergTextService.findPassage — whole words', () => {
       length: 4,
       laterMatches: 2,
       offsets: [0, 15, 27],
+      contexts: [text, text, text],
       offsetsTruncated: false,
       wholeWords: true,
     });
@@ -1841,6 +1844,51 @@ describe('GutenbergTextService.findPassage — whole words', () => {
       wholeWords: true,
     });
   });
+
+  it('extracts stored line contexts cut to at most 80 UTF-16 units per side without splitting surrogate pairs (#98)', () => {
+    const service = makeService();
+    const book84 = ' Letter 4\n Chapter 1\n Chapter 10\n\nChapter 1\n\nBody text.';
+    const res = service.findPassage(cachedOf(book84), 'chapter 1', 0, { allMatches: true });
+    expect(res?.offsets).toEqual([11, 22, 34]);
+    expect(res?.contexts).toEqual([' Chapter 1', ' Chapter 10', 'Chapter 1']);
+
+    // Long single-line HTML paragraph: cut to at most 80 units on each side, never splitting surrogate pairs.
+    const leftPad = `${'a'.repeat(79)}😀`; // 81 units; matchStart - 80 falls inside 😀!
+    const rightPad = `${'b'.repeat(79)}😀z`; // 82 units; matchEnd + 80 falls inside 😀!
+    const longLine = `X${leftPad}NEEDLE${rightPad}Y`;
+    const longRes = service.findPassage(cachedOf(longLine), 'needle', 0, { allMatches: true });
+    expect(longRes?.contexts).toHaveLength(1);
+    const ctx = longRes?.contexts?.[0] ?? '';
+    expect(ctx).toBe(`${'a'.repeat(78)}😀NEEDLE${'b'.repeat(79)}`);
+    expect(ctx.length).toBeLessThanOrEqual(80 + 6 + 80);
+
+    // Multi-line match returns from start of opening line to end of closing line.
+    const multi = 'Header\nLine one Chapter\n1 end\nFooter';
+    const multiRes = service.findPassage(cachedOf(multi), 'chapter 1', 0, { allMatches: true });
+    expect(multiRes?.contexts).toEqual(['Line one Chapter\n1 end']);
+
+    // Absent when allMatches is false/omitted.
+    expect(service.findPassage(cachedOf(book84), 'chapter 1', 0)?.contexts).toBeUndefined();
+  });
+
+  it('bounds all_matches context extraction on a single long line without newlines over a 64× span (#98)', () => {
+    const service = makeService();
+    const measure = (size: number) => {
+      const filler = 'x'.repeat(Math.floor(size / 120));
+      const text = `${filler}needle`.repeat(120);
+      const start = process.threadCpuUsage();
+      service.findPassage(cachedOf(text), 'needle', 0, { allMatches: true });
+      const elapsed = process.threadCpuUsage(start);
+      return elapsed.user + elapsed.system;
+    };
+    measure(5000);
+    for (let size = 10000; size <= 320000; size *= 2) {
+      const baseline = measure(5000);
+      const cpu = measure(size);
+      expect(cpu).toBeLessThan(2_000_000);
+      expect(cpu / Math.max(baseline, 1)).toBeLessThan(256);
+    }
+  }, 0);
 
   it('pages to the same offsets as one uninterrupted scan', () => {
     const unit = 'mists mist, mist2 mist\nmist ';

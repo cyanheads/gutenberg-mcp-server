@@ -5,10 +5,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   foldCatalogPhrase,
+  foldCatalogTerms,
   foldCatalogText,
   foldSearchText,
   isReadable,
   normalizeSearchParams,
+  stripSentencePunctuationFromWords,
 } from '@/services/gutendex/types.js';
 
 describe('catalog text folding', () => {
@@ -52,6 +54,83 @@ describe('catalog text folding', () => {
     expect(foldCatalogText('foo-')).toBe('foo ');
     expect(foldCatalogPhrase('  -foo -- bar—baz\t\n ')).toBe('foo bar baz');
   });
+
+  it('keeps initial runs as one phrase and trims surrounding punctuation without dropping lone punctuation (#94, #95)', () => {
+    expect(foldCatalogTerms('S.O.S.')).toEqual(['s. o. s.']);
+    expect(foldCatalogTerms('S. O. S.')).toEqual(['s. o. s.']);
+    expect(foldCatalogTerms('D.D.')).toEqual(['d. d.']);
+    expect(foldCatalogTerms('D. D.')).toEqual(['d. d.']);
+    expect(foldCatalogTerms('H.G. Wells')).toEqual(['h. g.', 'wells']);
+    expect(foldCatalogTerms('H.G.Wells')).toEqual(['h. g.', 'wells']);
+    expect(foldCatalogTerms('H. G. Wells')).toEqual(['h. g.', 'wells']);
+    expect(foldCatalogTerms('J.-K. Huysmans')).toEqual(['j. k.', 'huysmans']);
+    expect(foldCatalogTerms('J.-K.Huysmans')).toEqual(['j. k.', 'huysmans']);
+    expect(foldCatalogTerms('D-Day')).toEqual(['d day']);
+    expect(foldCatalogTerms('Frankenstein, or the Modern Prometheus')).toEqual([
+      'frankenstein',
+      'or',
+      'the',
+      'modern',
+      'prometheus',
+    ]);
+    expect(foldCatalogTerms('“The Raven” Poe')).toEqual(['the', 'raven', 'poe']);
+    expect(foldCatalogTerms('Pride & Prejudice')).toEqual(['pride', 'prejudice']);
+    expect(foldCatalogTerms('(H.G. Wells)')).toEqual(['h. g.', 'wells']);
+    expect(foldCatalogTerms(',')).toEqual([',']);
+    expect(foldCatalogTerms('&')).toEqual(['&']);
+    expect(foldCatalogTerms('Who?')).toEqual(['who?']);
+    expect(foldCatalogTerms("'Tis")).toEqual(["'tis"]);
+    expect(foldCatalogTerms('!!!')).toEqual(['!!!']);
+    expect(foldCatalogTerms('A. B., C. D.')).toEqual(['a. b.', 'c. d.']);
+    expect(foldCatalogTerms('S.O.S.!')).toEqual(['s. o. s.!']);
+    expect(foldCatalogTerms('D.D.?')).toEqual(['d. d.?']);
+    expect(foldCatalogTerms("H.G.'s")).toEqual(["h. g.'s"]);
+    expect(foldCatalogTerms("H.G.O'Brien")).toEqual(['h. g.', "o'brien"]);
+    expect(foldCatalogTerms('Mr.Smith Ph.D. St.John 2a.b')).toEqual([
+      'mr.smith',
+      'ph.d.',
+      'st.john',
+      '2a.b',
+    ]);
+    expect(stripSentencePunctuationFromWords('Frankenstein?')).toBe('Frankenstein');
+    expect(stripSentencePunctuationFromWords('(Frankenstein?)')).toBe('Frankenstein');
+    expect(stripSentencePunctuationFromWords('‘Tis')).toBe('Tis');
+    expect(stripSentencePunctuationFromWords("o'clock")).toBeUndefined();
+    expect(stripSentencePunctuationFromWords('???')).toBeUndefined();
+    expect(stripSentencePunctuationFromWords('Frankenstein,')).toBeUndefined();
+  });
+
+  it.each([
+    ['dense punctuation wrappers', (size: number) => `${'('.repeat(size)}a${')'.repeat(size)}`],
+    ['long sentence punctuation', (size: number) => `${'?'.repeat(size)}a${'!'.repeat(size)}`],
+    [
+      'one long line ending in a break',
+      (size: number) => `${'(a.b-c?), '.repeat(Math.ceil(size / 10)).slice(0, size - 2)}\ny`,
+    ],
+    ['breaks throughout', (size: number) => '  \r\n'.repeat(Math.ceil(size / 4)).slice(0, size)],
+  ])(
+    'bounds foldCatalogTerms and stripSentencePunctuationFromWords CPU over a 64× span for %s',
+    (_label, makeInput) => {
+      const measure = (size: number) => {
+        const input = makeInput(size);
+        const start = process.threadCpuUsage();
+        for (let i = 0; i < 4; i++) {
+          foldCatalogTerms(input);
+          stripSentencePunctuationFromWords(input);
+        }
+        const elapsed = process.threadCpuUsage(start);
+        return elapsed.user + elapsed.system;
+      };
+      measure(5000);
+      for (let size = 10000; size <= 320000; size *= 2) {
+        const baseline = measure(5000);
+        const cpu = measure(size);
+        expect(cpu).toBeLessThan(2_000_000);
+        expect(cpu / Math.max(baseline, 1)).toBeLessThan(256);
+      }
+    },
+    0,
+  );
 
   it.each([
     ['chained initials', (size: number) => 'a.'.repeat(Math.ceil(size / 2)).slice(0, size)],

@@ -117,7 +117,7 @@ describe('GutendexService.getBook — catalog mirror read path', () => {
 
     expect(book.id).toBe(MIRRORED_ID);
     expect(book.title).not.toBe('');
-    expect(book.editors.length).toBeGreaterThan(0);
+    expect(book.editors?.length).toBeGreaterThan(0);
     expect(http.calls).toHaveLength(0);
   });
 

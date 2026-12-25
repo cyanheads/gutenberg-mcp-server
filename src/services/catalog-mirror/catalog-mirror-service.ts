@@ -39,12 +39,14 @@ import {
   foldCatalogText,
   normalizeSearchParams,
   type SearchParams,
+  stripSentencePunctuationFromWords,
 } from '@/services/gutendex/types.js';
 import {
   bookFromRow,
   CATALOG_TABLE,
   type CatalogBookRow,
   catalogStoreSpec,
+  hasUninspectedBookDetails,
   hasUninspectedRdf,
   rowFromBook,
 } from './catalog-mirror-store.js';
@@ -74,6 +76,10 @@ const REFRESH_JOB_ID = 'gutenberg-catalog-mirror-refresh';
 /** Result of a hydrated mirror query. */
 export interface CatalogQueryResult {
   books: Book[];
+  /** Present when an empty mirror search retried with leading/trailing `?`, `!`, and `'` removed. */
+  effectiveParams?: SearchParams;
+  /** True when results came from retrying without leading/trailing `?`, `!`, and `'`. */
+  ignoredSentencePunctuation?: true;
   /** Some rows have not been checked for metadata required by the active filters. */
   partialCoverage?: true;
   /** Total matches before `limit` / `offset`. */
@@ -108,8 +114,209 @@ function resumePosition(cursor: string | undefined, identity: string | undefined
 }
 
 /** Encode distinct literal search terms for SQLite's json_each. */
-function foldedTerms(text: string): string {
-  return JSON.stringify(foldCatalogTerms(text));
+function foldedTerms(text: string): { json: string; hasPhrase: boolean } {
+  const terms = foldCatalogTerms(text);
+  return { json: JSON.stringify(terms), hasPhrase: terms.some((term) => term.includes(' ')) };
+}
+
+/**
+ * Pure-SQLite predicate matching a single character that separates words in folded
+ * catalog text (ASCII non-alphanumeric plus common Latin-1/general/CJK punctuation).
+ */
+function sqlBoundaryChar(charExpr: string): string {
+  return `((unicode(${charExpr}) < 128 AND NOT (${charExpr} GLOB '[a-z0-9]')) OR unicode(${charExpr}) IN (160, 161, 171, 183, 187, 191) OR (unicode(${charExpr}) BETWEEN 8192 AND 8303) OR (unicode(${charExpr}) BETWEEN 12288 AND 12351))`;
+}
+
+/**
+ * Pure-SQLite match for a term against a folded text column. Single-word terms use
+ * plain `instr` substring matching; phrase terms (containing a space) starting with a
+ * word character must start at a word boundary, checking every occurrence in the string.
+ */
+function sqlTermMatch(col: string, termExpr: string, mayHavePhrase: boolean): string {
+  if (!mayHavePhrase) return `instr(${col}, ${termExpr}) > 0`;
+  const termStartsBoundary = sqlBoundaryChar(`substr(${termExpr}, 1, 1)`);
+  const basePrevBoundary = sqlBoundaryChar(`substr(${col}, instr(${col}, ${termExpr}) - 1, 1)`);
+  const nextPos = `instr(substr(rest, pos + 1), ${termExpr})`;
+  const stepPrevBoundary = sqlBoundaryChar(`substr(substr(rest, pos), ${nextPos}, 1)`);
+  return `(instr(${col}, ${termExpr}) > 0 AND (instr(${termExpr}, ' ') = 0 OR ${termStartsBoundary} OR EXISTS (
+    WITH RECURSIVE hit(pos, rest, ok) AS (
+      SELECT instr(${col}, ${termExpr}), ${col},
+        CASE WHEN instr(${col}, ${termExpr}) = 1 OR ${basePrevBoundary} THEN 1 ELSE 0 END
+      UNION ALL
+      SELECT ${nextPos} + 1, substr(rest, pos),
+        CASE WHEN ${stepPrevBoundary} THEN 1 ELSE 0 END
+      FROM hit
+      WHERE ok = 0 AND ${nextPos} > 0
+    )
+    SELECT 1 FROM hit WHERE ok = 1
+  )))`;
+}
+
+const RETRY_WORD_FILTERS = ['query', 'author', 'contributor', 'translator', 'editor'] as const;
+
+/** Build retry params with leading/trailing `?`, `!`, and `'` stripped when any word filter changes. */
+function buildSentencePunctuationRetry(params: SearchParams): SearchParams | undefined {
+  let changed = false;
+  const next: SearchParams = { ...params };
+  for (const field of RETRY_WORD_FILTERS) {
+    const value = params[field];
+    if (!value) continue;
+    const stripped = stripSentencePunctuationFromWords(value);
+    if (stripped !== undefined && stripped !== value) {
+      next[field] = stripped;
+      changed = true;
+    }
+  }
+  return changed ? next : undefined;
+}
+
+/** Assemble the parameterized WHERE clause and bind values for one mirror query. */
+function buildMirrorWhere(params: SearchParams): { where: string; values: SqlValue[] } {
+  const predicates: string[] = [];
+  const values: SqlValue[] = [];
+  if (params.query) {
+    const { json, hasPhrase } = foldedTerms(params.query);
+    predicates.push(`NOT EXISTS (
+      SELECT 1 FROM json_each(?) AS term
+      WHERE NOT ${sqlTermMatch('title_folded', 'term.value', hasPhrase)}
+        AND NOT EXISTS (
+          SELECT 1 FROM json_each(authors_folded) AS author
+          WHERE ${sqlTermMatch('author.value', 'term.value', hasPhrase)}
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM json_each(alternatives_folded) AS title
+          WHERE ${sqlTermMatch('title.value', 'term.value', hasPhrase)}
+        )
+    )`);
+    values.push(json);
+  }
+  if (params.author) {
+    const { json, hasPhrase } = foldedTerms(params.author);
+    predicates.push(`EXISTS (
+      SELECT 1 FROM json_each(authors_folded) AS author
+      WHERE NOT EXISTS (
+        SELECT 1 FROM json_each(?) AS term
+        WHERE NOT ${sqlTermMatch('author.value', 'term.value', hasPhrase)}
+          AND NOT EXISTS (
+            SELECT 1 FROM json_each(author_aliases_folded, '$[' || author.key || ']') AS alias
+            WHERE ${sqlTermMatch('alias.value', 'term.value', hasPhrase)}
+          )
+      )
+    )`);
+    values.push(json);
+  }
+  if (params.contributor) {
+    const { json, hasPhrase } = foldedTerms(params.contributor);
+    predicates.push(`NOT EXISTS (
+      SELECT 1 FROM json_each(?) AS term
+      WHERE NOT EXISTS (
+        SELECT 1 FROM json_each(contributors_folded) AS contributor
+        WHERE ${sqlTermMatch('contributor.value', 'term.value', hasPhrase)}
+      )
+    )`);
+    values.push(json);
+  }
+  if (params.contents) {
+    const phrase = foldCatalogPhrase(params.contents);
+    if (phrase.includes(' ')) {
+      predicates.push(
+        `EXISTS (SELECT 1 FROM (SELECT ? AS value) AS term WHERE ${sqlTermMatch('contents_folded', 'term.value', true)})`,
+      );
+    } else {
+      predicates.push('instr(contents_folded, ?) > 0');
+    }
+    values.push(phrase);
+  }
+  if (params.translator) {
+    const { json, hasPhrase } = foldedTerms(params.translator);
+    predicates.push(
+      `NOT EXISTS (SELECT 1 FROM json_each(?) AS term WHERE NOT EXISTS (SELECT 1 FROM json_each(translators_folded) AS translator WHERE ${sqlTermMatch('translator.value', 'term.value', hasPhrase)}))`,
+    );
+    values.push(json);
+  }
+  if (params.editor) {
+    const { json, hasPhrase } = foldedTerms(params.editor);
+    predicates.push(
+      `NOT EXISTS (SELECT 1 FROM json_each(?) AS term WHERE NOT EXISTS (SELECT 1 FROM json_each(editors_folded) AS editor WHERE ${sqlTermMatch('editor.value', 'term.value', hasPhrase)}))`,
+    );
+    values.push(json);
+  }
+  if (params.topic) {
+    /** A lone accent or dash beside a word folds to spaces, which no heading starts or ends with. */
+    const topic = foldCatalogText(params.topic).trim();
+    if (topic.includes(' ')) {
+      predicates.push(
+        `(EXISTS (SELECT 1 FROM json_each(subjects_folded) AS s, (SELECT ? AS value) AS term WHERE ${sqlTermMatch('s.value', 'term.value', true)}) OR EXISTS (SELECT 1 FROM json_each(bookshelves_folded) AS b, (SELECT ? AS value) AS term WHERE ${sqlTermMatch('b.value', 'term.value', true)}))`,
+      );
+    } else {
+      predicates.push(
+        '(EXISTS (SELECT 1 FROM json_each(subjects_folded) WHERE instr(value, ?) > 0) OR EXISTS (SELECT 1 FROM json_each(bookshelves_folded) WHERE instr(value, ?) > 0))',
+      );
+    }
+    values.push(topic, topic);
+  }
+  if (params.languages?.length) {
+    predicates.push(
+      'EXISTS (SELECT 1 FROM json_each(languages) WHERE value IN (SELECT value FROM json_each(?)))',
+    );
+    values.push(JSON.stringify(params.languages));
+  }
+  if (params.media_type?.length) {
+    predicates.push(
+      'EXISTS (SELECT 1 FROM json_each(?) AS type WHERE media_type = type.value COLLATE NOCASE)',
+    );
+    values.push(JSON.stringify(params.media_type));
+  }
+  if (params.lcc?.length) {
+    predicates.push(
+      'EXISTS (SELECT 1 FROM json_each(lcc) AS code CROSS JOIN json_each(?) AS prefix WHERE instr(lower(code.value), lower(prefix.value)) = 1)',
+    );
+    values.push(JSON.stringify(params.lcc));
+  }
+  if (params.ids) {
+    predicates.push('id IN (SELECT value FROM json_each(?))');
+    values.push(JSON.stringify(params.ids));
+  }
+  if (params.author_year_start !== undefined) {
+    predicates.push('(author_birth_max >= ? OR author_death_max >= ?)');
+    values.push(params.author_year_start, params.author_year_start);
+  }
+  if (params.author_year_end !== undefined) {
+    predicates.push('(author_birth_min <= ? OR author_death_min <= ?)');
+    values.push(params.author_year_end, params.author_year_end);
+  }
+  if (params.author_year_start !== undefined && params.author_year_end !== undefined) {
+    /** The stored extremes span a book's authors, so two authors can satisfy them together. */
+    predicates.push(
+      "EXISTS (SELECT 1 FROM json_each(authors) AS author WHERE (author.value ->> 'birth_year' >= ? OR author.value ->> 'death_year' >= ?) AND (author.value ->> 'birth_year' <= ? OR author.value ->> 'death_year' <= ?))",
+    );
+    values.push(
+      params.author_year_start,
+      params.author_year_start,
+      params.author_year_end,
+      params.author_year_end,
+    );
+  }
+  if (params.mime_type) {
+    predicates.push(
+      'EXISTS (SELECT 1 FROM json_each(formats) WHERE substr(key, 1, length(?)) = ?)',
+    );
+    values.push(params.mime_type, params.mime_type);
+  }
+  if (params.copyright?.length) {
+    predicates.push(
+      'EXISTS (SELECT 1 FROM json_each(?) AS status WHERE copyright IS status.value)',
+    );
+    values.push(
+      JSON.stringify(
+        params.copyright.map((status) => (status === 'null' ? null : Number(status === 'true'))),
+      ),
+    );
+  }
+  return {
+    where: predicates.length ? ` WHERE ${predicates.join(' AND ')}` : '',
+    values,
+  };
 }
 
 export class CatalogMirrorService {
@@ -235,124 +442,6 @@ export class CatalogMirrorService {
   async searchBooks(input: SearchParams): Promise<CatalogQueryResult> {
     const params = normalizeSearchParams(input);
     if (params.ids?.length === 0) return { books: [], total: 0 };
-    const predicates: string[] = [];
-    const values: SqlValue[] = [];
-    if (params.query) {
-      predicates.push(`NOT EXISTS (
-        SELECT 1 FROM json_each(?) AS term
-        WHERE instr(title_folded, term.value) = 0
-          AND NOT EXISTS (
-            SELECT 1 FROM json_each(authors_folded) AS author
-            WHERE instr(author.value, term.value) > 0
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM json_each(alternatives_folded) AS title
-            WHERE instr(title.value, term.value) > 0
-          )
-      )`);
-      values.push(foldedTerms(params.query));
-    }
-    if (params.author) {
-      predicates.push(`EXISTS (
-        SELECT 1 FROM json_each(authors_folded) AS author
-        WHERE NOT EXISTS (
-          SELECT 1 FROM json_each(?) AS term
-          WHERE instr(author.value, term.value) = 0
-            AND NOT EXISTS (
-              SELECT 1 FROM json_each(author_aliases_folded, '$[' || author.key || ']') AS alias
-              WHERE instr(alias.value, term.value) > 0
-            )
-        )
-      )`);
-      values.push(foldedTerms(params.author));
-    }
-    if (params.contributor) {
-      predicates.push(`NOT EXISTS (
-        SELECT 1 FROM json_each(?) AS term
-        WHERE NOT EXISTS (
-          SELECT 1 FROM json_each(contributors_folded) AS contributor
-          WHERE instr(contributor.value, term.value) > 0
-        )
-      )`);
-      values.push(foldedTerms(params.contributor));
-    }
-    if (params.contents) {
-      predicates.push('instr(contents_folded, ?) > 0');
-      values.push(foldCatalogPhrase(params.contents));
-    }
-    if (params.translator) {
-      predicates.push(
-        'NOT EXISTS (SELECT 1 FROM json_each(?) AS term WHERE NOT EXISTS (SELECT 1 FROM json_each(translators_folded) AS translator WHERE instr(translator.value, term.value) > 0))',
-      );
-      values.push(foldedTerms(params.translator));
-    }
-    if (params.topic) {
-      predicates.push(
-        '(EXISTS (SELECT 1 FROM json_each(subjects_folded) WHERE instr(value, ?) > 0) OR EXISTS (SELECT 1 FROM json_each(bookshelves_folded) WHERE instr(value, ?) > 0))',
-      );
-      /** A lone accent or dash beside a word folds to spaces, which no heading starts or ends with. */
-      const topic = foldCatalogText(params.topic).trim();
-      values.push(topic, topic);
-    }
-    if (params.languages?.length) {
-      predicates.push(
-        'EXISTS (SELECT 1 FROM json_each(languages) WHERE value IN (SELECT value FROM json_each(?)))',
-      );
-      values.push(JSON.stringify(params.languages));
-    }
-    if (params.media_type?.length) {
-      predicates.push(
-        'EXISTS (SELECT 1 FROM json_each(?) AS type WHERE media_type = type.value COLLATE NOCASE)',
-      );
-      values.push(JSON.stringify(params.media_type));
-    }
-    if (params.lcc?.length) {
-      predicates.push(
-        'EXISTS (SELECT 1 FROM json_each(lcc) AS code CROSS JOIN json_each(?) AS prefix WHERE instr(lower(code.value), lower(prefix.value)) = 1)',
-      );
-      values.push(JSON.stringify(params.lcc));
-    }
-    if (params.ids) {
-      predicates.push('id IN (SELECT value FROM json_each(?))');
-      values.push(JSON.stringify(params.ids));
-    }
-    if (params.author_year_start !== undefined) {
-      predicates.push('(author_birth_max >= ? OR author_death_max >= ?)');
-      values.push(params.author_year_start, params.author_year_start);
-    }
-    if (params.author_year_end !== undefined) {
-      predicates.push('(author_birth_min <= ? OR author_death_min <= ?)');
-      values.push(params.author_year_end, params.author_year_end);
-    }
-    if (params.author_year_start !== undefined && params.author_year_end !== undefined) {
-      /** The stored extremes span a book's authors, so two authors can satisfy them together. */
-      predicates.push(
-        "EXISTS (SELECT 1 FROM json_each(authors) AS author WHERE (author.value ->> 'birth_year' >= ? OR author.value ->> 'death_year' >= ?) AND (author.value ->> 'birth_year' <= ? OR author.value ->> 'death_year' <= ?))",
-      );
-      values.push(
-        params.author_year_start,
-        params.author_year_start,
-        params.author_year_end,
-        params.author_year_end,
-      );
-    }
-    if (params.mime_type) {
-      predicates.push(
-        'EXISTS (SELECT 1 FROM json_each(formats) WHERE substr(key, 1, length(?)) = ?)',
-      );
-      values.push(params.mime_type, params.mime_type);
-    }
-    if (params.copyright?.length) {
-      predicates.push(
-        'EXISTS (SELECT 1 FROM json_each(?) AS status WHERE copyright IS status.value)',
-      );
-      values.push(
-        JSON.stringify(
-          params.copyright.map((status) => (status === 'null' ? null : Number(status === 'true'))),
-        ),
-      );
-    }
-    const where = predicates.length ? ` WHERE ${predicates.join(' AND ')}` : '';
     const order =
       params.sort === 'ascending'
         ? 'id ASC'
@@ -361,18 +450,50 @@ export class CatalogMirrorService {
           : 'download_count DESC, id ASC';
     const db = await this.mirror.raw();
     const { appliedLimit, offset } = discoveryWindow(params);
-    return db.transaction(() => {
+    const run = (candidate: SearchParams) => {
+      const { where, values } = buildMirrorWhere(candidate);
       const { total } = db
         .prepare<{ total: number }>(`SELECT COUNT(*) AS total FROM books${where}`)
         .get(...values) as { total: number };
-      const rows = db
-        .prepare<CatalogBookRow>(`SELECT * FROM books${where} ORDER BY ${order} LIMIT ? OFFSET ?`)
-        .all(...values, appliedLimit, Math.min(offset, Number.MAX_SAFE_INTEGER));
+      const rows =
+        total === 0
+          ? []
+          : db
+              .prepare<CatalogBookRow>(
+                `SELECT * FROM books${where} ORDER BY ${order} LIMIT ? OFFSET ?`,
+              )
+              .all(...values, appliedLimit, Math.min(offset, Number.MAX_SAFE_INTEGER));
+      return { total, rows };
+    };
+    return db.transaction(() => {
+      const first = run(params);
+      let effectiveParams = params;
+      let chosen = first;
+      let ignoredSentencePunctuation = false;
+      if (first.total === 0) {
+        const retryParams = buildSentencePunctuationRetry(params);
+        if (retryParams) {
+          const retried = run(retryParams);
+          if (retried.total > 0) {
+            chosen = retried;
+            effectiveParams = retryParams;
+            ignoredSentencePunctuation = true;
+          }
+        }
+      }
       const usesRdf =
-        params.query || params.author || params.contributor || params.contents || params.lcc;
+        effectiveParams.query ||
+        effectiveParams.author ||
+        effectiveParams.contributor ||
+        effectiveParams.contents ||
+        effectiveParams.lcc;
       return {
-        books: rows.map(bookFromRow),
-        total,
+        books: chosen.rows.map(bookFromRow),
+        total: chosen.total,
+        ...(ignoredSentencePunctuation && {
+          effectiveParams,
+          ignoredSentencePunctuation: true as const,
+        }),
         ...(usesRdf && hasUninspectedRdf(db) && { partialCoverage: true as const }),
       };
     });
@@ -405,7 +526,7 @@ export class CatalogMirrorService {
       (head.stamp < checkpoint ||
         (head.stamp === checkpoint &&
           cursor === undefined &&
-          !hasUninspectedRdf(await this.mirror.raw())))
+          !hasUninspectedBookDetails(await this.mirror.raw())))
     ) {
       return;
     }

@@ -52,7 +52,9 @@ const extraMetadata = {
   alternative_titles: null,
   contributors: null,
   contents: null,
+  edition: null,
   release_date: null,
+  series: null,
   source_imprint: null,
   reading_ease: null,
   lcc: null,
@@ -101,6 +103,8 @@ describe('gutenbergGetBook', () => {
         { name: 'Second credit', role: 'Unknown_role', birth_year: null, death_year: 1870 },
       ],
       release_date: '1993-10-01',
+      edition: `(See also #1323) ${ACTIVE_MARKDOWN}`,
+      series: [ACTIVE_MARKDOWN, 'Produced from Astounding Science Fiction April 1960.'],
       source_imprint: `London: Publisher, 1818. ${ACTIVE_MARKDOWN}`,
       reading_ease: 'Reading ease score: 65.0 (8th & 9th grade).',
       lcc: ['PR', 'PS'],
@@ -129,6 +133,8 @@ describe('gutenbergGetBook', () => {
       `${ACTIVE_MARKDOWN} (1800–?) | Role: Illustrator`,
       'Second credit (?–1870) | Role: Unknown_role',
       'Release date: 1993-10-01',
+      `Edition: ${values.edition}`,
+      `Series: ${ACTIVE_MARKDOWN}; Produced from Astounding Science Fiction April 1960.`,
       `Source imprint: ${values.source_imprint}`,
       `Reading ease: ${values.reading_ease}`,
       'LCC: PR; PS',
@@ -143,6 +149,7 @@ describe('gutenbergGetBook', () => {
       lcc: list,
       alternative_titles: list,
       contributors: list,
+      series: list,
       authors: [{ ...mockBook.authors[0]!, aliases: list }],
     });
     const result = await runToolContract(gutenbergGetBook, { id: 84 });
@@ -150,6 +157,8 @@ describe('gutenbergGetBook', () => {
       lcc: list,
       alternative_titles: list,
       contributors: list,
+      series: list,
+      edition: null,
       authors: [{ aliases: list, webpage: null }],
       release_date: null,
       source_imprint: null,
@@ -157,7 +166,7 @@ describe('gutenbergGetBook', () => {
       contents: null,
     });
     const text = readBack(contentText(result)).text;
-    for (const label of ['LCC', 'Alternative titles', 'Contributors', 'Author 1 aliases'])
+    for (const label of ['LCC', 'Alternative titles', 'Contributors', 'Series', 'Author 1 aliases'])
       expect(text).toContain(`${label}: ${list === null ? 'Not available' : 'None'}`);
     for (const label of ['Release date', 'Source imprint', 'Reading ease', 'Contents'])
       expect(text).toContain(`${label}: Not available`);
@@ -557,6 +566,8 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
         'LCC: Not available',
         `Bookshelves: ${list(book.bookshelves)}`,
         'Release date: Not available',
+        `Edition: ${book.edition ?? 'Not available'}`,
+        `Series: ${book.series === null ? 'Not available' : book.series.length > 0 ? book.series.join('; ') : 'None'}`,
         'Source imprint: Not available',
         'Reading ease: Not available',
       ].join('\n'),

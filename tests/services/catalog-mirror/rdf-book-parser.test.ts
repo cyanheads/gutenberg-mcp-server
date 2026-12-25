@@ -102,6 +102,31 @@ C  </dcterms:tableOfContents>
     expect(parseBookRdf(xml, 1)?.source_imprint).toBe(expected);
   });
 
+  it('extracts and cleans edition (marc250) and series (marc440) statements in document order (#100)', () => {
+    expect(parse(1209)).toMatchObject({
+      id: 1209,
+      edition: '(See also #1323, a slightly different version with footnotes)',
+      series: [],
+    });
+    expect(parse(22541)).toMatchObject({
+      id: 22541,
+      edition: null,
+      series: ['The Stainless Steel Rat Produced from Astounding Science Fiction April 1960.'],
+    });
+    const xml = `<rdf:RDF><pgterms:ebook>
+      <dcterms:title>Multi Series</dcterms:title>
+      <pgterms:marc250>  $a2nd ed., $brev. $5  </pgterms:marc250>
+      <pgterms:marc440>First Series&#13;\n  $vVol. 1</pgterms:marc440>
+      <pgterms:marc440>  $a  </pgterms:marc440>
+      <pgterms:marc440>Second Series ; $vNo. 2</pgterms:marc440>
+    </pgterms:ebook></rdf:RDF>`;
+    expect(parseBookRdf(xml, 999)).toMatchObject({
+      edition: '2nd ed., rev. $5',
+      series: ['First Series Vol. 1', 'Second Series ; No. 2'],
+    });
+    expect(parse(84)).toMatchObject({ edition: null, series: [] });
+  });
+
   it('preserves direct bibliographic notes and excludes nested file descriptions', () => {
     expect(parse(84)).toMatchObject({
       source_notes: expect.arrayContaining([
@@ -379,11 +404,13 @@ describe('parseBookRdf — parity with the live Gutendex record', () => {
       'alternative_titles',
       'contents',
       'contributors',
+      'edition',
       'has_plain_text',
       'is_readable',
       'lcc',
       'reading_ease',
       'release_date',
+      'series',
       'source_imprint',
       'source_notes',
       'summary',

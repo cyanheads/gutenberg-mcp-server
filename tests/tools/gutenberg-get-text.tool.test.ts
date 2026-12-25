@@ -77,7 +77,9 @@ const textBook = {
   alternative_titles: null,
   contributors: null,
   contents: null,
+  edition: null,
   release_date: null,
+  series: null,
   source_imprint: null,
   reading_ease: null,
   lcc: null,
@@ -553,9 +555,11 @@ describe('gutenbergGetText — find', () => {
       length: 3,
       laterMatches: 100,
       offsets,
+      contexts: expect.any(Array),
       offsetsTruncated: true,
       nextOffset: 401,
     });
+    expect(match?.contexts).toHaveLength(100);
     expect(first.structuredContent).toMatchObject({ text: 'a', length: 1 });
     expect(contentText(first)).toContain(`Offsets: [${offsets.join(', ')}]`);
     expect(contentText(first)).toContain('Offsets truncated: true | Next offset: 401');
@@ -568,6 +572,7 @@ describe('gutenbergGetText — find', () => {
       length: 3,
       laterMatches: 0,
       offsets: [404],
+      contexts: expect.any(Array),
       offsetsTruncated: false,
     });
     expect(contentText(second)).toContain('Offsets: [404] | Offsets truncated: false');
@@ -582,14 +587,52 @@ describe('gutenbergGetText — find', () => {
       all_matches: true,
       limit: 1,
     });
-    expect(gutenbergGetText.output.parse(result.structuredContent).match).toEqual({
+    const parsed = gutenbergGetText.output.parse(result.structuredContent).match;
+    expect(parsed).toEqual({
       offset: 0,
       length: 2,
       laterMatches: 99,
       offsets: Array.from({ length: 100 }, (_, index) => index * 2),
+      contexts: expect.any(Array),
       offsetsTruncated: false,
     });
+    expect(parsed?.contexts).toHaveLength(100);
     expect(contentText(result)).not.toContain('next occurrence');
+  });
+
+  it('renders match.contexts in a collision-safe fenced block beside offsets (#98)', async () => {
+    const text = ' Chapter 1\n Chapter 10\n````\nChapter 1\n';
+    mockTextService.fetchAndCacheText.mockResolvedValue({ ...passageCache, text });
+    const result = await runToolContract(gutenbergGetText, {
+      id: 84,
+      find: 'chapter 1',
+      all_matches: true,
+      limit: 1,
+    });
+    const parsed = gutenbergGetText.output.parse(result.structuredContent);
+    expect(parsed.match?.offsets).toEqual([1, 12, 28]);
+    expect(parsed.match?.contexts).toEqual([' Chapter 1', ' Chapter 10', 'Chapter 1']);
+    const blocks = readBack(contentText(result)).blocks;
+    expect(blocks).toContainEqual({
+      container: undefined,
+      kind: 'code',
+      text: '1:  Chapter 1\n12:  Chapter 10\n28: Chapter 1',
+    });
+
+    // Collision-safe fence when a context itself contains backtick runs.
+    const fenced = '```chapter 1```';
+    mockTextService.fetchAndCacheText.mockResolvedValue({ ...passageCache, text: fenced });
+    const fencedRes = await runToolContract(gutenbergGetText, {
+      id: 84,
+      find: 'chapter 1',
+      all_matches: true,
+      limit: 1,
+    });
+    expect(readBack(contentText(fencedRes)).blocks).toContainEqual({
+      container: undefined,
+      kind: 'code',
+      text: `3: ${fenced}`,
+    });
   });
 
   it('leaves ordinary reads and single-match responses intact when paging is inactive', async () => {
