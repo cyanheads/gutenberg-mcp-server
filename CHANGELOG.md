@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-25
+
+Mirror search fixes initial runs, phrase word boundaries, and surrounding punctuation; discovery adds editor filtering, row translators/editors, and media_type guidance; gutenberg_get_book adds edition/series and gutenberg_get_text adds all_matches line contexts.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-22 · ⚠️ Breaking
 
 Catalog mirror folds quotes, initials, and dashes (breaking for dash-only filters), live paging adapts to larger Gutendex pages, HTML conversion cleans page markers and sup/sub, and gutenberg_get_text adds copyright with a 256 MiB in-memory cache.
