@@ -5,6 +5,7 @@
  * @module tests/services/gutenberg-text/gutenberg-text-service.test
  */
 
+import { gzipSync } from 'node:zlib';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { databaseError, JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
@@ -67,6 +68,7 @@ const book: Book = {
   download_count: 75000,
   summary: null,
   summaries: [],
+  files: null,
   formats: { 'text/plain; charset=utf-8': 'https://www.gutenberg.org/ebooks/1342.txt.utf-8' },
   has_plain_text: true,
   is_readable: true,
@@ -846,8 +848,13 @@ function standInMirror(
       mirror.requests.push(request);
       const range = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get('range') ?? '');
       if (!range || request.headers.get('if-range') !== ETAG) {
+        const wireBytes =
+          wholeHeaders.get('content-encoding') === 'gzip' &&
+          request.headers.get('accept-encoding')?.includes('gzip')
+            ? new Uint8Array(gzipSync(bytes))
+            : bytes;
         return new Response(
-          mirrorBody(request, bytes, bytesPerTick, () => {
+          mirrorBody(request, wireBytes, bytesPerTick, () => {
             mirror.cancelled += 1;
           }),
           { headers: wholeHeaders },
@@ -975,7 +982,9 @@ describe('GutenbergTextService — ranged reads of the largest files', () => {
       null,
       ...rangesOf(bytes.length),
     ]);
-    expect(mirror.requests[0]?.headers.get('accept-encoding')).toBeNull();
+    expect(mirror.requests[0]?.headers.get('accept-encoding')).toBe(
+      process.versions.bun ? 'gzip, deflate, br, zstd' : null,
+    );
     for (const request of mirror.requests.slice(1)) {
       expect(request.headers.get('accept-encoding')).toBe('identity');
       expect(request.headers.get('if-range')).toBe(ETAG);
@@ -1022,7 +1031,9 @@ describe('GutenbergTextService — ranged reads of the largest files', () => {
     const entry = await read();
     expect(mirror.requests).toHaveLength(1);
     expect(mirror.requests[0]?.headers.get('range')).toBeNull();
-    expect(mirror.requests[0]?.headers.get('accept-encoding')).toBeNull();
+    expect(mirror.requests[0]?.headers.get('accept-encoding')).toBe(
+      process.versions.bun ? 'gzip, deflate, br, zstd' : null,
+    );
     expect(mirror.cancelled).toBe(0);
     expect(entry.text.match(/😀/gu)).toHaveLength(3);
   });

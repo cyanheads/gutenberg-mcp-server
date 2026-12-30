@@ -1429,7 +1429,8 @@ describe('GutendexService — per-book RDF lookup', () => {
     expect(await service.getBook(84, ctx)).toEqual(first);
     expect(http.calls).toHaveLength(1);
     // The entry is the parsed record, not the RDF document it came from.
-    expect(await ctx.state.get('gutenberg/book/v3/84')).toEqual(first);
+    expect(await ctx.state.get('gutenberg/book/v4/84')).toEqual(first);
+    expect(first.files).toHaveLength(14);
 
     vi.setSystemTime(new Date('2026-11-11T01:00:01Z'));
     await service.getBook(84, ctx);
@@ -1442,6 +1443,7 @@ describe('GutendexService — per-book RDF lookup', () => {
     await ctx.state.set('gutendex/book/84', { ...rawBook, id: 84, title: 'Stale Gutendex shape' });
     await ctx.state.set('gutenberg/book/v1/84', { id: 84, title: 'Stale RDF shape' });
     await ctx.state.set('gutenberg/book/v2/84', { id: 84, title: 'Stale v2 RDF shape' });
+    await ctx.state.set('gutenberg/book/v3/84', { id: 84, title: 'Stale v3 RDF shape' });
 
     const book = await makeService().getBook(84, ctx);
 
@@ -1450,9 +1452,11 @@ describe('GutendexService — per-book RDF lookup', () => {
       id: 84,
       edition: null,
       series: [],
+      files: expect.any(Array),
       lcc: expect.any(Array),
       release_date: expect.any(String),
     });
+    expect(book.files).toHaveLength(14);
     expect(http.calls).toHaveLength(1);
   });
 });
@@ -1602,6 +1606,7 @@ describe('GutendexService — normalizeBook fidelity', () => {
     const [book] = (await makeService().searchBooks({ ids: [1342] }, ctx)).books;
 
     expect(book?.editors).toBeNull();
+    expect(book?.files).toBeNull();
     expect(book?.summaries).toEqual([]);
     expect(book?.summary).toBeNull();
   });

@@ -13,6 +13,7 @@ import { XMLParser } from 'fast-xml-parser';
 import {
   type Author,
   type Book,
+  type BookFile,
   type Contributor,
   hasPlainText,
   isReadable,
@@ -145,12 +146,23 @@ function rdfValue(node: unknown): string | undefined {
   return textOf(firstDescendant(node, 'rdf:value'));
 }
 
+/** Strict non-negative integer pattern for `dcterms:extent` byte counts. */
+const NON_NEGATIVE_INTEGER_RE = /^\d+$/;
+
 /** Parse an integer-typed RDF literal, tolerating a leading sign and surrounding space. */
 function intOf(value: unknown): number | null {
   const text = textOf(value)?.trim();
   if (!text) return null;
   const parsed = Number.parseInt(text, 10);
   return Number.isNaN(parsed) ? null : parsed;
+}
+
+/** Parse a strict non-negative safe integer byte count, preserving `0` and rejecting malformed values. */
+function nonNegativeSafeIntOf(value: unknown): number | null {
+  const text = textOf(value)?.trim();
+  if (!text || !NON_NEGATIVE_INTEGER_RE.test(text)) return null;
+  const parsed = Number(text);
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 /**
@@ -287,6 +299,39 @@ function formatsOf(ebook: unknown): Record<string, string> {
 }
 
 /**
+ * Pick one MIME type for a `pgterms:file` that may carry multiple `dcterms:format` tags.
+ * Zip archives pair `application/zip` with `application/octet-stream` or an inner type
+ * (such as `text/html; charset=utf-8`), so `application/zip` always wins; otherwise the
+ * first non-`application/octet-stream` value wins before falling back to the first value.
+ */
+function selectFileMime(formats: readonly string[]): string | undefined {
+  if (formats.length === 0) return undefined;
+  if (formats.includes('application/zip')) return 'application/zip';
+  return formats.find((format) => format !== 'application/octet-stream') ?? formats[0];
+}
+
+/**
+ * Every `pgterms:file` in document order that carries a non-empty `rdf:about` URL and
+ * at least one `dcterms:format` value. `size_bytes` reads the first `dcterms:extent` as
+ * a non-negative safe integer (`0` stays `0`; absent or malformed stays `null`).
+ */
+function filesOf(ebook: unknown): BookFile[] {
+  const files: BookFile[] = [];
+  for (const file of descendants(ebook, 'pgterms:file')) {
+    const url = attrOf(file, 'rdf:about');
+    if (!url) continue;
+    const formats = descendants(file, 'dcterms:format')
+      .map(rdfValue)
+      .filter((value): value is string => Boolean(value));
+    const mime_type = selectFileMime(formats);
+    if (mime_type === undefined) continue;
+    const size_bytes = nonNegativeSafeIntOf(asArray((file as XmlNode)['dcterms:extent'])[0]);
+    files.push({ mime_type, size_bytes, url });
+  }
+  return files;
+}
+
+/**
  * Copyright status from the rights statement. Anything that is neither an explicit
  * public-domain nor an explicit copyright notice stays unknown rather than being
  * forced to a boolean.
@@ -359,6 +404,7 @@ export function parseBookRdf(xml: string, id: number): Book | null {
     contributors: contributorsOf(ebook),
     contents: contents?.trim() ? contents : null,
     edition: cleanMarcStatement(textOf(asArray(ebook['pgterms:marc250'])[0])),
+    files: filesOf(ebook),
     release_date: textOf(asArray(ebook['dcterms:issued'])[0]) || null,
     reading_ease: textOf(asArray(ebook['pgterms:marc908'])[0]) || null,
     series,

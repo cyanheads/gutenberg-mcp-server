@@ -282,6 +282,7 @@ function normalizeBook(raw: RawBook): Book {
     contributors: null,
     contents: null,
     edition: null,
+    files: null,
     release_date: null,
     reading_ease: null,
     series: null,
@@ -701,8 +702,8 @@ export class GutendexService {
       };
     }
 
-    /** Parsed RDF with the current catalog fields; v2 entries lack edition and series. */
-    const cacheKey = `gutenberg/book/v3/${id}`;
+    /** Parsed RDF with the current catalog fields; v3 entries lack full file listings. */
+    const cacheKey = `gutenberg/book/v4/${id}`;
     const cached = await ctx.state.get<Book>(cacheKey);
     if (cached) {
       ctx.log.debug('Book cache hit', { id });

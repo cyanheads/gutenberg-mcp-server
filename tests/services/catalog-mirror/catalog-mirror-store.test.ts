@@ -131,7 +131,7 @@ describe('catalogStoreSpec', () => {
     try {
       const db = await store.raw();
       db.exec('DROP TRIGGER assert_v8_folded_fts');
-      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 9 }]);
+      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 10 }]);
       expect(await store.readState()).toEqual(beforeState);
 
       const first = db.prepare<Record<string, unknown>>('SELECT * FROM books WHERE id = 1').get();
@@ -247,6 +247,7 @@ describe('catalogStoreSpec', () => {
       'contributors_folded',
       'edition',
       'editors_folded',
+      'files',
       'lcc',
       'reading_ease',
       'release_date',
@@ -271,7 +272,7 @@ describe('catalogStoreSpec', () => {
       const before = await old.readState();
       await old.close();
       const db = await store.raw();
-      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 9 }]);
+      expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 10 }]);
       expect(await store.readState()).toEqual(before);
       expect(
         db
@@ -292,6 +293,7 @@ describe('catalogStoreSpec', () => {
         contributors_folded: null,
         contents_folded: null,
         alternatives_folded: null,
+        files: null,
         lcc: null,
       });
       expect(bookFromRow(rows[0]!)).toMatchObject({
@@ -299,6 +301,7 @@ describe('catalogStoreSpec', () => {
         alternative_titles: null,
         contributors: null,
         contents: null,
+        files: null,
         lcc: null,
         reading_ease: null,
         release_date: null,
@@ -624,7 +627,7 @@ describe('catalogStoreSpec', () => {
               .all(),
           ).toEqual([{ translators_folded: '["grenier, edouard","maude, louise"]' }]);
           expect(await store.readState()).toEqual(before);
-          expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 9 }]);
+          expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 10 }]);
           expect((await store.integrityCheck()).ok).toBe(true);
 
           for (const translator of ['ÉDOUARD', 'louise grenier']) {
@@ -696,7 +699,7 @@ describe('catalogStoreSpec', () => {
         expect(await columnNames(store)).toContain('translators_folded');
         expect(await columnNames(store)).toContain('editors_folded');
         const db = await store.raw();
-        expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 9 }]);
+        expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 10 }]);
         expect(await updateTrigger(store)).toHaveLength(1);
         await store.applyBatch([rowFromBook(parse(1399))], []);
         const { rows } = await store.query({ limit: 1, offset: 0 });
@@ -712,7 +715,8 @@ describe('catalogStoreSpec', () => {
       const spec = catalogStoreSpec(path);
       const v8Columns = Object.fromEntries(
         Object.entries(spec.columns).filter(
-          ([key]) => key !== 'editors_folded' && key !== 'edition' && key !== 'series',
+          ([key]) =>
+            key !== 'editors_folded' && key !== 'edition' && key !== 'series' && key !== 'files',
         ),
       );
       const old = sqliteMirrorStore({ ...spec, columns: v8Columns, version: 8, migrations: [] });
@@ -722,6 +726,7 @@ describe('catalogStoreSpec', () => {
         delete row.editors_folded;
         delete row.edition;
         delete row.series;
+        delete row.files;
         return row;
       };
       const editedRow = stripV9({
@@ -756,7 +761,7 @@ describe('catalogStoreSpec', () => {
       try {
         const db = await service.mirror.raw();
         db.exec('DROP TRIGGER assert_v9_fts');
-        expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 9 }]);
+        expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 10 }]);
         expect(await service.mirror.store.readState()).toEqual(before);
         expect(
           db.prepare('SELECT count(*) AS total, count(editors_folded) AS folded FROM books').get(),
@@ -798,6 +803,75 @@ describe('catalogStoreSpec', () => {
           edition: null,
           series: ['The Stainless Steel Rat Produced from Astounding Science Fiction April 1960.'],
         });
+      } finally {
+        await service.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('migrates v9 to v10, leaving files null and indexing uninspected files without discovery partialCoverage (#103)', async () => {
+      const dir = scratch('gutenberg-v10-');
+      const path = join(dir, 'v9.sqlite');
+      const spec = catalogStoreSpec(path);
+      const v9Columns = Object.fromEntries(
+        Object.entries(spec.columns).filter(([key]) => key !== 'files'),
+      );
+      const old = sqliteMirrorStore({ ...spec, columns: v9Columns, version: 9, migrations: [] });
+      const baseBook = parse(84);
+      const v9Row = { ...rowFromBook(baseBook) };
+      delete v9Row.files;
+      await old.applyBatch([v9Row], []);
+      await old.writeState({
+        status: 'complete',
+        completedAt: '2026-12-01T00:00:00.000Z',
+        checkpoint: '2026-12-01T00:00:00.000Z',
+        total: 1,
+      });
+      const before = await old.readState();
+      await old.close();
+
+      const service = new CatalogMirrorService({
+        gutendexBaseUrl: 'https://catalog.test/books/',
+        gutenbergTextBaseUrl: 'https://mirror.test',
+        mirrorPath: path,
+      });
+      try {
+        const db = await service.mirror.raw();
+        expect(db.prepare('SELECT version FROM schema_version').all()).toEqual([{ version: 10 }]);
+        expect(await service.mirror.store.readState()).toEqual(before);
+        expect(hasUninspectedRdf(db)).toBe(false);
+        expect(hasUninspectedBookDetails(db)).toBe(true);
+        expect(
+          db.prepare('EXPLAIN QUERY PLAN SELECT id FROM books WHERE files IS NULL LIMIT 1').all(),
+        ).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              detail: expect.stringContaining('books_uninspected_files'),
+            }),
+          ]),
+        );
+
+        const found = await service.searchBooks({ query: 'Frankenstein' });
+        expect(found.total).toBe(1);
+        expect(found.partialCoverage).toBeUndefined();
+        expect(found.books[0]?.files).toBeNull();
+
+        const [migrated] = await service.getBooks([84]);
+        expect(migrated?.files).toBeNull();
+        expect((await service.mirror.store.integrityCheck()).ok).toBe(true);
+
+        /** Re-writing rows with inspected files (including []) clears hasUninspectedBookDetails. */
+        const book19466 = parse(19466);
+        const book69279 = parse(69279);
+        await service.mirror.store.applyBatch(
+          [rowFromBook(baseBook), rowFromBook(book19466), rowFromBook(book69279)],
+          [],
+        );
+        expect(hasUninspectedBookDetails(db)).toBe(false);
+        const [repaired84, stored19466, stored69279] = await service.getBooks([84, 19466, 69279]);
+        expect(repaired84?.files).toEqual(baseBook.files);
+        expect(stored19466?.files).toHaveLength(108);
+        expect(stored69279?.files).toEqual([]);
       } finally {
         await service.close();
         rmSync(dir, { recursive: true, force: true });
@@ -948,6 +1022,38 @@ describe('rowFromBook / bookFromRow', () => {
       );
     }
   });
+  it('distinguishes unavailable legacy files, inspected empty files, valid lists, and corrupt JSON (#103)', () => {
+    const book = parse(84);
+    const legacy = { ...rowFromBook(book) };
+    delete legacy.files;
+    expect(bookFromRow(legacy).files).toBeNull();
+
+    const sampleFiles = [
+      {
+        url: 'https://example.test/zero.bin',
+        mime_type: 'application/octet-stream',
+        size_bytes: 0,
+      },
+      { url: 'https://example.test/unknown.mp3', mime_type: 'audio/mpeg', size_bytes: null },
+      { url: 'https://example.test/track.ogg', mime_type: 'audio/ogg', size_bytes: 12345 },
+    ];
+    for (const files of [null, [], sampleFiles]) {
+      expect(bookFromRow(rowFromBook({ ...book, files })).files).toEqual(files);
+    }
+
+    for (const corrupt of [
+      '{not-json',
+      '{}',
+      '123',
+      '[{"url":123,"mime_type":"text/plain","size_bytes":1}]',
+      '[{"url":"https://x.test/a","mime_type":"text/plain","size_bytes":-1}]',
+      '[{"url":"https://x.test/a","mime_type":"text/plain","size_bytes":1.5}]',
+      '[{"url":"https://x.test/a","mime_type":"text/plain","size_bytes":"10"}]',
+    ]) {
+      expect(bookFromRow({ ...rowFromBook(book), files: corrupt }).files).toBeNull();
+    }
+  });
+
   it.each([84, 1073, 1399, 10056, 10137, 45304])(
     'round-trips book %i without losing a field',
     (id) => {

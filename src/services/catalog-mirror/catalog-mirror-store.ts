@@ -14,6 +14,7 @@
 import type { MirrorRow, SqliteHandle, SqliteMirrorStoreSpec } from '@cyanheads/mcp-ts-core/mirror';
 import {
   type Book,
+  type BookFile,
   type Contributor,
   foldCatalogPhrase,
   foldCatalogText,
@@ -49,6 +50,7 @@ const RDF_METADATA_COLUMNS = {
   contributors: 'TEXT',
   contributors_folded: 'TEXT',
   edition: 'TEXT',
+  files: 'TEXT',
   lcc: 'TEXT',
   reading_ease: 'TEXT',
   release_date: 'TEXT',
@@ -62,14 +64,16 @@ export function hasUninspectedRdf(db: SqliteHandle): boolean {
 }
 
 /**
- * Whether any row lacks RDF detail fields added in v6 (`author_aliases`) or v9 (`series`).
- * Used by `harvest` so `mirror refresh` repairs migrated rows even at an unchanged checkpoint,
- * without triggering discovery `partialCoverage` notices for detail-only fields.
+ * Whether any row lacks RDF detail fields added in v6 (`author_aliases`), v9 (`series`),
+ * or v10 (`files`). Used by `harvest` so `mirror refresh` repairs migrated rows even at
+ * an unchanged checkpoint, without triggering discovery `partialCoverage` notices for
+ * detail-only fields.
  */
 export function hasUninspectedBookDetails(db: SqliteHandle): boolean {
   return (
     hasUninspectedRdf(db) ||
-    db.prepare('SELECT id FROM books WHERE series IS NULL LIMIT 1').get() != null
+    db.prepare('SELECT id FROM books WHERE series IS NULL LIMIT 1').get() != null ||
+    db.prepare('SELECT id FROM books WHERE files IS NULL LIMIT 1').get() != null
   );
 }
 
@@ -139,7 +143,7 @@ export function catalogStoreSpec(path: string): SqliteMirrorStoreSpec {
     path,
     table: CATALOG_TABLE,
     primaryKey: 'id',
-    version: 9,
+    version: 10,
     migrations: [
       {
         version: 2,
@@ -420,6 +424,25 @@ export function catalogStoreSpec(path: string): SqliteMirrorStoreSpec {
           );
         },
       },
+      {
+        version: 10,
+        up(db) {
+          /**
+           * Add nullable `files` column (JSON `BookFile[]`) and a partial index so
+           * `mirror refresh` detects pre-v10 rows without scanning the table.
+           */
+          const existing = new Set(
+            db
+              .prepare<{ name: string }>('PRAGMA table_info(books)')
+              .all()
+              .map(({ name }) => name),
+          );
+          if (!existing.has('files')) db.exec('ALTER TABLE books ADD COLUMN files TEXT');
+          db.exec(
+            'CREATE INDEX IF NOT EXISTS books_uninspected_files ON books(id) WHERE files IS NULL',
+          );
+        },
+      },
     ],
     columns: {
       id: 'INTEGER',
@@ -514,6 +537,7 @@ export function rowFromBook(book: Book): CatalogBookRow {
     contributors: nullableJson(book.contributors),
     contributors_folded: book.contributors === null ? null : foldedNames(book.contributors),
     edition: book.edition,
+    files: nullableJson(book.files),
     lcc: nullableJson(book.lcc),
     reading_ease: book.reading_ease,
     release_date: book.release_date,
@@ -555,6 +579,32 @@ function parseNullableJson<T>(value: unknown): T | null {
   return value == null ? null : parseJson<T>(value);
 }
 
+/** Parse and validate stored `files` JSON; missing or malformed values return null. */
+function parseBookFiles(value: unknown): BookFile[] | null {
+  if (typeof value !== 'string') return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  const files: BookFile[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== 'object' || entry === null) return null;
+    const { url, mime_type, size_bytes } = entry as Record<string, unknown>;
+    if (typeof url !== 'string' || typeof mime_type !== 'string') return null;
+    if (
+      size_bytes !== null &&
+      (typeof size_bytes !== 'number' || !Number.isSafeInteger(size_bytes) || size_bytes < 0)
+    ) {
+      return null;
+    }
+    files.push({ mime_type, size_bytes, url });
+  }
+  return files;
+}
+
 /** Translate a stored row back into the normalized book shape the live path returns. */
 export function bookFromRow(row: MirrorRow): Book {
   const summaries = parseJson<string[]>(row.summaries);
@@ -574,6 +624,7 @@ export function bookFromRow(row: MirrorRow): Book {
     contents: typeof row.contents === 'string' ? row.contents : null,
     contributors: parseNullableJson<Contributor[]>(row.contributors),
     edition: typeof row.edition === 'string' ? row.edition : null,
+    files: parseBookFiles(row.files),
     lcc: parseNullableJson<string[]>(row.lcc),
     reading_ease: typeof row.reading_ease === 'string' ? row.reading_ease : null,
     release_date: typeof row.release_date === 'string' ? row.release_date : null,

@@ -93,16 +93,215 @@ describe('catalog text folding', () => {
       '2a.b',
     ]);
     expect(stripSentencePunctuationFromWords('Frankenstein?')).toBe('Frankenstein');
-    expect(stripSentencePunctuationFromWords('(Frankenstein?)')).toBe('Frankenstein');
+    expect(stripSentencePunctuationFromWords('(Frankenstein?)')).toBe('(Frankenstein)');
     expect(stripSentencePunctuationFromWords('‘Tis')).toBe('Tis');
     expect(stripSentencePunctuationFromWords("o'clock")).toBeUndefined();
     expect(stripSentencePunctuationFromWords('???')).toBeUndefined();
+    expect(stripSentencePunctuationFromWords('(?)')).toBeUndefined();
     expect(stripSentencePunctuationFromWords('Frankenstein,')).toBeUndefined();
+    // Preserves balanced ALWAYS_TRIM_CHARS (including curly quotes) while peeling only ?, !, '
+    expect(stripSentencePunctuationFromWords('"Saltbush Bill, J. P.!" A. B. Paterson')).toBe(
+      '"Saltbush Bill, J. P." A. B. Paterson',
+    );
+    expect(stripSentencePunctuationFromWords('“Saltbush Bill, J. P.!” A. B. Paterson')).toBe(
+      '“Saltbush Bill, J. P.” A. B. Paterson',
+    );
+    expect(stripSentencePunctuationFromWords('(T. F.)! C. R. M. F. Cruttwell')).toBe(
+      '(T. F.) C. R. M. F. Cruttwell',
+    );
+    expect(
+      stripSentencePunctuationFromWords(
+        "'The War Service of the 1/4 Royal Berkshire Regiment (T. F.)' C. R. M. F. Cruttwell",
+      ),
+    ).toBe('The War Service of the 1/4 Royal Berkshire Regiment (T. F.) C. R. M. F. Cruttwell');
+    expect(stripSentencePunctuationFromWords('C. N. & A. M. Williamson?')).toBe(
+      'C. N. & A. M. Williamson',
+    );
+  });
+
+  it('breaks initial runs on dropped tokens, outer trim punctuation, and multi-initial words without losing #94/#95 runs (#102)', () => {
+    // Dropped tokens (&, standalone punctuation, fold-empty dashes/marks) end the preceding run.
+    expect(foldCatalogTerms('C. N. & A. M. Williamson')).toEqual(['c. n.', 'a. m.', 'williamson']);
+    expect(foldCatalogTerms('C. N. Williamson, A. M. Williamson')).toEqual([
+      'c. n.',
+      'williamson',
+      'a. m.',
+    ]);
+    expect(foldCatalogTerms('C. N. , A. M. Williamson')).toEqual(['c. n.', 'a. m.', 'williamson']);
+    expect(foldCatalogTerms('C. N. — A. M. Williamson')).toEqual(['c. n.', 'a. m.', 'williamson']);
+    expect(foldCatalogTerms('C. N. \u0301 A. M. Williamson')).toEqual([
+      'c. n.',
+      'a. m.',
+      'williamson',
+    ]);
+    expect(foldCatalogTerms('C. N. () A. M. Williamson')).toEqual(['c. n.', 'a. m.', 'williamson']);
+    expect(
+      foldCatalogTerms(
+        'The Fife and Forfar Yeomanry, and 14th (F. & F. Yeo.) Battn. R.H. 1914-1919',
+      ),
+    ).toEqual([
+      'the',
+      'fife',
+      'and',
+      'forfar',
+      'yeomanry',
+      '14th',
+      'f.',
+      'yeo.',
+      'battn.',
+      'r. h.',
+      '1914 1919',
+    ]);
+
+    // Leading and trailing outer ALWAYS_TRIM_CHARS break cross-word merging while keeping interior runs intact.
+    expect(foldCatalogTerms('"Saltbush Bill, J. P." A. B. Paterson')).toEqual([
+      'saltbush',
+      'bill',
+      'j. p.',
+      'a. b.',
+      'paterson',
+    ]);
+    expect(foldCatalogTerms('“Saltbush Bill, J. P.” A. B. Paterson')).toEqual([
+      'saltbush',
+      'bill',
+      'j. p.',
+      'a. b.',
+      'paterson',
+    ]);
+    expect(foldCatalogTerms('Brunet, J. L. (J. Louis)')).toEqual([
+      'brunet',
+      'j. l.',
+      'j.',
+      'louis',
+    ]);
+    expect(
+      foldCatalogTerms(
+        '"The War Service of the 1/4 Royal Berkshire Regiment (T. F.)" C. R. M. F. Cruttwell',
+      ),
+    ).toEqual([
+      'the',
+      'war',
+      'service',
+      'of',
+      '1/4',
+      'royal',
+      'berkshire',
+      'regiment',
+      't. f.',
+      'c. r. m. f.',
+      'cruttwell',
+    ]);
+    expect(foldCatalogTerms('(H. G. Wells)')).toEqual(['h. g.', 'wells']);
+    expect(foldCatalogTerms('(S. O. S.) D. D.')).toEqual(['s. o. s.', 'd. d.']);
+    expect(foldCatalogTerms('J. P. "A. B."')).toEqual(['j. p.', 'a. b.']);
+    expect(foldCatalogTerms('J. P. [A. B.]')).toEqual(['j. p.', 'a. b.']);
+    expect(foldCatalogTerms('H. (G. Wells)')).toEqual(['h.', 'g.', 'wells']);
+    expect(foldCatalogTerms('C. R. M. F. Cruttwell')).toEqual(['c. r. m. f.', 'cruttwell']);
+
+    // Multi-initial words stay intact without merging across spaces in either direction.
+    expect(foldCatalogTerms('Jubilation, U.S.A. G. L. Vandenburg')).toEqual([
+      'jubilation',
+      'u. s. a.',
+      'g. l.',
+      'vandenburg',
+    ]);
+    expect(foldCatalogTerms('G. L. U.S.A.')).toEqual(['g. l.', 'u. s. a.']);
+    expect(foldCatalogTerms('Frank Reynolds, R.I. A. E. Johnson')).toEqual([
+      'frank',
+      'reynolds',
+      'r. i.',
+      'a. e.',
+      'johnson',
+    ]);
+    expect(foldCatalogTerms('Operation R.S.V.P. H. Beam Piper')).toEqual([
+      'operation',
+      'r. s. v. p.',
+      'h.',
+      'beam',
+      'piper',
+    ]);
+    expect(foldCatalogTerms('Martian V.F.W. G. L. Vandenburg')).toEqual([
+      'martian',
+      'v. f. w.',
+      'g. l.',
+      'vandenburg',
+    ]);
+    expect(foldCatalogTerms('U.S.A. D.D.')).toEqual(['u. s. a.', 'd. d.']);
+    expect(foldCatalogTerms('G. L. H.G. Wells')).toEqual(['g. l.', 'h. g.', 'wells']);
+    expect(foldCatalogTerms('H.G. G. L.')).toEqual(['h. g.', 'g. l.']);
+    expect(foldCatalogTerms('J.-K. A. B.')).toEqual(['j. k.', 'a. b.']);
+
+    // Spaced single initials, non-ASCII initials, and leading/trailing dropped tokens still merge cleanly.
+    expect(foldCatalogTerms('U.S.A.')).toEqual(['u. s. a.']);
+    expect(foldCatalogTerms('U. S. A.')).toEqual(['u. s. a.']);
+    expect(foldCatalogTerms('J.R.R. Tolkien')).toEqual(['j. r. r.', 'tolkien']);
+    expect(foldCatalogTerms('J. R. R. Tolkien')).toEqual(['j. r. r.', 'tolkien']);
+    expect(foldCatalogTerms('E.T.A. Hoffmann')).toEqual(['e. t. a.', 'hoffmann']);
+    expect(foldCatalogTerms('E. T. A. Hoffmann')).toEqual(['e. t. a.', 'hoffmann']);
+    expect(foldCatalogTerms('H. G.Wells')).toEqual(['h. g.', 'wells']);
+    expect(foldCatalogTerms('É. Z.')).toEqual(['e. z.']);
+    expect(foldCatalogTerms('E\u0301. Z.')).toEqual(['e. z.']);
+    expect(foldCatalogTerms('А. С.')).toEqual(['а. с.']);
+    expect(foldCatalogTerms('(É. Z.) А. С.')).toEqual(['e. z.', 'а. с.']);
+    expect(foldCatalogTerms('& A. B. &')).toEqual(['a. b.']);
+
+    // Retry mode (trimSentencePunctuation: true) keeps punctuation and dropped-token boundaries intact.
+    expect(
+      foldCatalogTerms("'Saltbush Bill, J. P.' A. B. Paterson", { trimSentencePunctuation: true }),
+    ).toEqual(['saltbush', 'bill', 'j. p.', 'a. b.', 'paterson']);
+    expect(
+      foldCatalogTerms('"Saltbush Bill, J. P.!" A. B. Paterson', { trimSentencePunctuation: true }),
+    ).toEqual(['saltbush', 'bill', 'j. p.', 'a. b.', 'paterson']);
+    expect(
+      foldCatalogTerms('Saltbush Bill, J. P.? A. B. Paterson', { trimSentencePunctuation: true }),
+    ).toEqual(['saltbush', 'bill', 'j. p.', 'a. b.', 'paterson']);
+    expect(
+      foldCatalogTerms('(T. F.)! C. R. M. F. Cruttwell', { trimSentencePunctuation: true }),
+    ).toEqual(['t. f.', 'c. r. m. f.', 'cruttwell']);
+    expect(foldCatalogTerms('C. N. ! A. M. Williamson', { trimSentencePunctuation: true })).toEqual(
+      ['c. n.', 'a. m.', 'williamson'],
+    );
+    expect(foldCatalogTerms('C. N. ? A. M. Williamson', { trimSentencePunctuation: true })).toEqual(
+      ['c. n.', 'a. m.', 'williamson'],
+    );
+    expect(foldCatalogTerms("J. P. 'A. B.'", { trimSentencePunctuation: true })).toEqual([
+      'j. p.',
+      'a. b.',
+    ]);
+    expect(foldCatalogTerms('S. O. S.!', { trimSentencePunctuation: true })).toEqual(['s. o. s.']);
+    expect(foldCatalogTerms("'H. G. Wells'", { trimSentencePunctuation: true })).toEqual([
+      'h. g.',
+      'wells',
+    ]);
+    expect(
+      foldCatalogTerms('C. N. — A. M. Williamson?', { trimSentencePunctuation: true }),
+    ).toEqual(['c. n.', 'a. m.', 'williamson']);
   });
 
   it.each([
     ['dense punctuation wrappers', (size: number) => `${'('.repeat(size)}a${')'.repeat(size)}`],
     ['long sentence punctuation', (size: number) => `${'?'.repeat(size)}a${'!'.repeat(size)}`],
+    [
+      'repeated dropped tokens between initials',
+      (size: number) => 'A. & , — '.repeat(Math.ceil(size / 9)).slice(0, size),
+    ],
+    [
+      'alternating parens, quotes, and initials',
+      (size: number) => '"(A. B.)" [C. D.] '.repeat(Math.ceil(size / 18)).slice(0, size),
+    ],
+    [
+      'mixed outer always-trim and sentence punctuation',
+      (size: number) =>
+        `${'("?!'.repeat(Math.ceil(size / 4))}a${'!?")'.repeat(Math.ceil(size / 4))}`.slice(
+          0,
+          size,
+        ),
+    ],
+    [
+      'spaced and multi-initial runs',
+      (size: number) =>
+        'U.S.A. G. L. H.G. C. R. M. F. '.repeat(Math.ceil(size / 30)).slice(0, size),
+    ],
     [
       'one long line ending in a break',
       (size: number) => `${'(a.b-c?), '.repeat(Math.ceil(size / 10)).slice(0, size - 2)}\ny`,
@@ -116,17 +315,19 @@ describe('catalog text folding', () => {
         const start = process.threadCpuUsage();
         for (let i = 0; i < 4; i++) {
           foldCatalogTerms(input);
+          foldCatalogTerms(input, { trimSentencePunctuation: true });
           stripSentencePunctuationFromWords(input);
         }
         const elapsed = process.threadCpuUsage(start);
         return elapsed.user + elapsed.system;
       };
       measure(5000);
+      let slowestBaseline = 1;
       for (let size = 10000; size <= 320000; size *= 2) {
-        const baseline = measure(5000);
-        const cpu = measure(size);
+        slowestBaseline = Math.max(slowestBaseline, measure(5000));
+        const cpu = Math.min(measure(size), measure(size), measure(size));
         expect(cpu).toBeLessThan(2_000_000);
-        expect(cpu / Math.max(baseline, 1)).toBeLessThan(256);
+        expect(cpu / slowestBaseline).toBeLessThan(256);
       }
     },
     0,

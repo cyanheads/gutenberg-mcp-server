@@ -268,6 +268,31 @@ describe('CatalogMirrorService — refresh', () => {
     }
   });
 
+  it('repairs files IS NULL rows at an unchanged checkpoint without triggering discovery partialCoverage (#103)', async () => {
+    await service.runSync({ mode: 'init' });
+    const db = await service.mirror.raw();
+    db.exec('UPDATE books SET files = NULL');
+
+    /** Discovery stays unaffected — no partialCoverage on RDF-backed predicates. */
+    const search = await service.searchBooks({ author: 'Confucius' });
+    expect(search.books.map(({ id }) => id)).toEqual([10056]);
+    expect(search).not.toHaveProperty('partialCoverage');
+    expect((await service.getBooks([84]))[0]?.files).toBeNull();
+
+    const getsBeforeRepair = mirror.gets;
+    const repaired = await service.runSync({ mode: 'refresh' });
+    expect(repaired.pagesFetched).toBeGreaterThan(0);
+    expect(mirror.gets).toBe(getsBeforeRepair + 1);
+    expect((await service.getBooks([84]))[0]?.files).toHaveLength(14);
+
+    /** Once repaired, a subsequent refresh at the same checkpoint does no work. */
+    const getsAfterRepair = mirror.gets;
+    const headsAfterRepair = mirror.heads;
+    expect((await service.runSync({ mode: 'refresh' })).pagesFetched).toBe(0);
+    expect(mirror.gets).toBe(getsAfterRepair);
+    expect(mirror.heads).toBe(headsAfterRepair + 1);
+  });
+
   it('applies the selected limit to the mirror offset and keeps the count', async () => {
     await service.runSync({ mode: 'init' });
     const result = await service.searchBooks({ sort: 'ascending', page: 2, limit: 3 });

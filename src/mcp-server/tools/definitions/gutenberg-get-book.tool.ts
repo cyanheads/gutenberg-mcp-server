@@ -1,6 +1,6 @@
 /**
  * @fileoverview Tool for fetching complete metadata for a single Project Gutenberg book
- * by its numeric ID, including the full formats map needed before fetching text.
+ * by its numeric ID, including the formats map and paginated full RDF file list.
  * @module mcp-server/tools/definitions/gutenberg-get-book
  */
 
@@ -17,10 +17,13 @@ import {
   renderPerson,
 } from '../catalog-output.js';
 
+/** Maximum number of RDF file entries returned per `gutenberg_get_book` call. */
+const FILES_PAGE_SIZE = 100;
+
 export const gutenbergGetBook = tool('gutenberg_get_book', {
   title: 'Get Gutenberg Book',
   description:
-    'Fetch Project Gutenberg metadata by book ID: titles, author names and aliases, translators, editors, contributor credits, edition and series statements, source notes, release date, imprint, reading ease, table of contents, subjects, classification, and available formats. Use is_readable before gutenberg_get_text.',
+    'Fetch Project Gutenberg metadata by book ID: titles, author names and aliases, translators, editors, contributor credits, edition and series statements, source notes, release date, imprint, reading ease, table of contents, subjects, classification, available formats, and paginated RDF file listings (use files_offset to page past 100 files, such as multi-track audiobooks). Use is_readable before gutenberg_get_text.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   inputAliases: { book_id: 'id' },
 
@@ -31,6 +34,14 @@ export const gutenbergGetBook = tool('gutenberg_get_book', {
       .positive()
       .describe(
         'Project Gutenberg book ID. Visible in Gutenberg URLs (e.g., gutenberg.org/ebooks/1342) and returned by gutenberg_search_books and gutenberg_browse_popular. Example: 1342 for Pride and Prejudice, 2600 for War and Peace.',
+      ),
+    files_offset: z
+      .number()
+      .int()
+      .min(0)
+      .default(0)
+      .describe(
+        'Zero-based offset into the RDF files list (up to 100 files per call). Pass files_next_offset from the previous response to page through remaining files.',
       ),
   }),
 
@@ -182,6 +193,44 @@ export const gutenbergGetBook = tool('gutenberg_get_book', {
       .describe(
         'Map of MIME type to download URL. Key types: "text/plain; charset=utf-8" (preferred for gutenberg_get_text), "text/html", "application/epub+zip", "image/jpeg" (cover). Not every format is present for every book.',
       ),
+    files: z
+      .array(
+        z
+          .object({
+            url: z.string().describe('Download URL for this file.'),
+            mime_type: z.string().describe('Resolved MIME type for this file.'),
+            size_bytes: z
+              .number()
+              .int()
+              .nonnegative()
+              .nullable()
+              .describe('File size in bytes from the RDF record, or null when unavailable.'),
+          })
+          .describe('One file entry from the book RDF record.'),
+      )
+      .nullable()
+      .describe(
+        'Paginated RDF files in document order (up to 100 per call), preserving every audiobook track and archive. [] means inspected with none or offset past end; null means unavailable.',
+      ),
+    files_total: z
+      .number()
+      .int()
+      .nonnegative()
+      .nullable()
+      .describe('Total number of files in the RDF record, or null when files is unavailable.'),
+    files_offset: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe('Zero-based offset applied to the returned files slice.'),
+    files_next_offset: z
+      .number()
+      .int()
+      .nonnegative()
+      .nullable()
+      .describe(
+        'Offset to pass as files_offset for the next page of files, or null when no more follow.',
+      ),
     has_plain_text: z
       .boolean()
       .describe(
@@ -242,6 +291,16 @@ export const gutenbergGetBook = tool('gutenberg_get_book', {
       });
     ctx.enrich({ catalogSource: source, catalogAsOf });
 
+    const filesOffset = input.files_offset;
+    const allFiles = book.files;
+    const files =
+      allFiles === null ? null : allFiles.slice(filesOffset, filesOffset + FILES_PAGE_SIZE);
+    const filesTotal = allFiles === null ? null : allFiles.length;
+    const filesNextOffset =
+      files !== null && filesTotal !== null && filesOffset + files.length < filesTotal
+        ? filesOffset + files.length
+        : null;
+
     return {
       id: book.id,
       title: book.title,
@@ -260,6 +319,10 @@ export const gutenbergGetBook = tool('gutenberg_get_book', {
       summary: book.summary,
       summaries: book.summaries,
       formats: book.formats,
+      files,
+      files_total: filesTotal,
+      files_offset: filesOffset,
+      files_next_offset: filesNextOffset,
       has_plain_text: book.has_plain_text,
       is_readable: book.is_readable,
       source_notes: book.source_notes,
@@ -370,6 +433,42 @@ export const gutenbergGetBook = tool('gutenberg_get_book', {
       }
     } else {
       lines.push('**Formats:** None');
+    }
+
+    lines.push('');
+    if (result.files === null) {
+      lines.push(
+        result.files_offset > 0
+          ? `**Files (offset ${result.files_offset}):** Not available`
+          : '**Files:** Not available',
+      );
+    } else if (result.files.length === 0 && result.files_total === 0) {
+      lines.push(
+        result.files_offset > 0
+          ? `**Files (0 total, offset ${result.files_offset}):** None`
+          : '**Files:** None',
+      );
+    } else if (result.files.length === 0) {
+      lines.push(
+        `**Files (showing 0 of ${result.files_total ?? 'unknown'}, offset ${result.files_offset}):** None`,
+      );
+    } else {
+      lines.push(
+        `**Files (showing ${result.files.length} of ${result.files_total ?? 'unknown'}, offset ${result.files_offset}):**`,
+      );
+      for (const file of result.files) {
+        const size =
+          file.size_bytes === null
+            ? 'Size: Not available'
+            : `${file.size_bytes} ${file.size_bytes === 1 ? 'byte' : 'bytes'}`;
+        lines.push(`  - ${markdownLink(file.mime_type, file.url)} | ${size}`);
+      }
+      if (result.files_next_offset !== null) {
+        lines.push('');
+        lines.push(
+          `More files available; call gutenberg_get_book with files_offset: ${result.files_next_offset}.`,
+        );
+      }
     }
 
     return [{ type: 'text', text: lines.join('\n') }];

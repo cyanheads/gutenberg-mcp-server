@@ -39,6 +39,7 @@ export const gutenbergBrowsePopular = tool('gutenberg_browse_popular', {
   description:
     'Browse up to 32 Project Gutenberg books by downloads in the last 30 days at the source snapshot. Filter by language, topic, MIME prefix, copyright status, media type or Library of Congress Classification. Media type and classification filters require the local mirror. Truncated results include executable search continuation.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  inputAliases: { language: 'languages' },
 
   input: z.object({
     media_type: discoveryFilters.media_type,

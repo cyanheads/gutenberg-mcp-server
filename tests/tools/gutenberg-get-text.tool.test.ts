@@ -68,6 +68,7 @@ const textBook = {
   download_count: 45000,
   summary: null,
   summaries: [],
+  files: null,
   formats: {
     'text/plain; charset=utf-8': 'https://www.gutenberg.org/ebooks/84.txt.utf-8',
   },
@@ -1459,8 +1460,8 @@ describe('gutenbergGetText — format()', () => {
     });
   });
 
-  it('reads any title back from both lines, with the wrappers intact', () => {
-    fc.assert(
+  it('reads any title back from both lines, with the wrappers intact', async () => {
+    await fc.assert(
       fc.property(hostileLine, (title) => {
         const output = titled(title);
         const doc = readBack(render(output));

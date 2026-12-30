@@ -196,6 +196,168 @@ C  </dcterms:tableOfContents>
     expect(book.bookshelves).toContain('Gothic Fiction');
   });
 
+  it('preserves formatsOf() Gutendex-parity URL selection on multi-track audiobooks, legacy zips, and empty records', () => {
+    /** Characterization: formatsOf() stays single-URL-per-MIME and unchanged by filesOf(). */
+    expect(parse(19466).formats).toEqual({
+      'audio/ogg': 'https://www.gutenberg.org/files/19466/19466-ogg/19466-ogg-00.ogg',
+      'audio/mp4': 'https://www.gutenberg.org/files/19466/19466-m4b/19466-m4b-00.m4b',
+      'audio/mpeg': 'https://www.gutenberg.org/files/19466/19466-mp3/19466-mp3-00.mp3',
+      'text/plain; charset=us-ascii': 'https://www.gutenberg.org/files/19466/19466.txt',
+      'application/rdf+xml': 'https://www.gutenberg.org/ebooks/19466.rdf',
+      'image/jpeg': 'https://www.gutenberg.org/cache/epub/19466/pg19466.cover.medium.jpg',
+      'application/octet-stream': 'https://www.gutenberg.org/files/19466/19466-m4b.zip',
+    });
+    expect(parse(225).formats['text/html; charset=utf-8']).toBe(
+      'https://www.gutenberg.org/files/225/225-h.zip',
+    );
+    expect(parse(1999).formats['text/plain; charset=us-ascii']).toBe(
+      'https://www.gutenberg.org/files/1999/1999.zip',
+    );
+    expect(parse(2002).formats['text/html; charset=us-ascii']).toBe(
+      'https://www.gutenberg.org/files/2002/2002-h.zip',
+    );
+    expect(parse(69279).formats).toEqual({});
+  });
+
+  it('extracts every RDF file in document order on a multi-track audiobook (19466) (#103)', () => {
+    const book = parse(19466);
+    expect(book.files).toHaveLength(108);
+    const counts = new Map<string, number>();
+    for (const file of book.files ?? []) {
+      counts.set(file.mime_type, (counts.get(file.mime_type) ?? 0) + 1);
+    }
+    expect(Object.fromEntries(counts)).toEqual({
+      'audio/ogg': 50,
+      'audio/mp4': 25,
+      'audio/mpeg': 25,
+      'text/plain; charset=us-ascii': 1,
+      'application/rdf+xml': 1,
+      'image/jpeg': 2,
+      'application/zip': 4,
+    });
+    expect(book.files?.[0]).toEqual({
+      url: 'https://www.gutenberg.org/files/19466/19466-ogg/19466-ogg-00.ogg',
+      mime_type: 'audio/ogg',
+      size_bytes: expect.any(Number),
+    });
+    const zips = (book.files ?? []).filter((file) => file.mime_type === 'application/zip');
+    expect(zips.map((file) => file.url)).toEqual([
+      'https://www.gutenberg.org/files/19466/19466-m4b.zip',
+      'https://www.gutenberg.org/files/19466/19466-mp3.zip',
+      'https://www.gutenberg.org/files/19466/19466-ogg.zip',
+      'https://www.gutenberg.org/files/19466/19466-spx.zip',
+    ]);
+  });
+
+  it('resolves multi-format zip archives and duplicate/octet-stream formats cleanly (225, 1999, 2002, 10056, 1209) (#103)', () => {
+    expect(
+      parse(225)
+        .files?.filter((file) => file.url.endsWith('.zip'))
+        .map((file) => file.mime_type),
+    ).toEqual(['application/zip', 'application/zip', 'application/zip']);
+    expect(
+      parse(1999)
+        .files?.filter((file) => file.url.endsWith('.zip'))
+        .map((file) => file.mime_type),
+    ).toEqual([
+      'application/zip',
+      'application/zip',
+      'application/zip',
+      'application/zip',
+      'application/zip',
+    ]);
+    expect(
+      parse(2002)
+        .files?.filter((file) => file.url.endsWith('.zip'))
+        .map((file) => file.mime_type),
+    ).toEqual(['application/zip', 'application/zip', 'application/zip', 'application/zip']);
+
+    /** Repeated dcterms:format (["text/html", "text/html"]) and repeated dcterms:extent. */
+    expect(
+      parse(10056).files?.find(
+        (file) => file.url === 'https://www.gutenberg.org/ebooks/10056.html.noimages',
+      ),
+    ).toEqual({
+      url: 'https://www.gutenberg.org/ebooks/10056.html.noimages',
+      mime_type: 'text/html',
+      size_bytes: 612630,
+    });
+    expect(
+      parse(1209).files?.find(
+        (file) => file.url === 'https://www.gutenberg.org/ebooks/1209.html.noimages',
+      ),
+    ).toEqual({
+      url: 'https://www.gutenberg.org/ebooks/1209.html.noimages',
+      mime_type: 'text/html',
+      size_bytes: 1358769,
+    });
+
+    /** 0-file RDF returns [] (inspected empty), never null. */
+    expect(parse(69279).files).toEqual([]);
+  });
+
+  it('handles synthetic multi-format order, missing attributes, and extent edge cases (#103)', () => {
+    const fileXml = (attrs: string, body: string) =>
+      `<dcterms:hasFormat><pgterms:file ${attrs}>${body}</pgterms:file></dcterms:hasFormat>`;
+    const fmt = (mime: string) =>
+      `<dcterms:format><rdf:Description><rdf:value>${mime}</rdf:value></rdf:Description></dcterms:format>`;
+    const ext = (val: string) => `<dcterms:extent>${val}</dcterms:extent>`;
+    const xml = `<rdf:RDF><pgterms:ebook>
+      <dcterms:title>Synthetic Files</dcterms:title>
+      ${fileXml('rdf:about="https://example.test/zip-first.zip"', `${fmt('application/zip')}${fmt('text/html')}${ext('0')}`)}
+      ${fileXml('rdf:about="https://example.test/non-octet.txt"', `${fmt('application/octet-stream')}${fmt('text/plain; charset=utf-8')}${ext('9007199254740991')}`)}
+      ${fileXml('rdf:about="https://example.test/octet-only.bin"', `${fmt('application/octet-stream')}${fmt('application/octet-stream')}`)}
+      ${fileXml('rdf:about="https://example.test/neg.bin"', `${fmt('application/octet-stream')}${ext('-5')}`)}
+      ${fileXml('rdf:about="https://example.test/frac.bin"', `${fmt('application/octet-stream')}${ext('12.5')}`)}
+      ${fileXml('rdf:about="https://example.test/alpha.bin"', `${fmt('application/octet-stream')}${ext('12px')}`)}
+      ${fileXml('rdf:about="https://example.test/sci.bin"', `${fmt('application/octet-stream')}${ext('1e5')}`)}
+      ${fileXml('rdf:about="https://example.test/overflow.bin"', `${fmt('application/octet-stream')}${ext('9007199254740992')}`)}
+      ${fileXml('rdf:about=""', `${fmt('text/plain')}${ext('10')}`)}
+      ${fileXml('', `${fmt('text/plain')}${ext('10')}`)}
+      ${fileXml('rdf:about="https://example.test/no-format.bin"', ext('10'))}
+      ${fileXml('rdf:about="https://example.test/empty-format.bin"', `${fmt('')}${ext('10')}`)}
+    </pgterms:ebook></rdf:RDF>`;
+
+    expect(parseBookRdf(xml, 1)?.files).toEqual([
+      { url: 'https://example.test/zip-first.zip', mime_type: 'application/zip', size_bytes: 0 },
+      {
+        url: 'https://example.test/non-octet.txt',
+        mime_type: 'text/plain; charset=utf-8',
+        size_bytes: 9007199254740991,
+      },
+      {
+        url: 'https://example.test/octet-only.bin',
+        mime_type: 'application/octet-stream',
+        size_bytes: null,
+      },
+      {
+        url: 'https://example.test/neg.bin',
+        mime_type: 'application/octet-stream',
+        size_bytes: null,
+      },
+      {
+        url: 'https://example.test/frac.bin',
+        mime_type: 'application/octet-stream',
+        size_bytes: null,
+      },
+      {
+        url: 'https://example.test/alpha.bin',
+        mime_type: 'application/octet-stream',
+        size_bytes: null,
+      },
+      {
+        url: 'https://example.test/sci.bin',
+        mime_type: 'application/octet-stream',
+        size_bytes: null,
+      },
+      {
+        url: 'https://example.test/overflow.bin',
+        mime_type: 'application/octet-stream',
+        size_bytes: null,
+      },
+    ]);
+  });
+
   it('keeps the first file of each MIME type, so the illustrated edition wins', () => {
     const book = parse(84);
     /** The record lists two `text/html` files; the `.html.images` one comes first. */
@@ -405,6 +567,7 @@ describe('parseBookRdf — parity with the live Gutendex record', () => {
       'contents',
       'contributors',
       'edition',
+      'files',
       'has_plain_text',
       'is_readable',
       'lcc',

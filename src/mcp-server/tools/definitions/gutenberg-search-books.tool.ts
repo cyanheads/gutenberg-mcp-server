@@ -34,6 +34,7 @@ export const gutenbergSearchBooks = tool('gutenberg_search_books', {
   description:
     'Search the Project Gutenberg catalog by title or author. The local mirror also searches alternative titles. Filter by author, translator, editor, contributor, table of contents, topic, language, author lifespan, IDs, media type, Library of Congress Classification, MIME prefix or copyright status. Check each filter’s local mirror requirements. Results include authors, translators, editors, media type, classification, download counts and readability. Use gutenberg_get_book for full metadata.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  inputAliases: { language: 'languages' },
 
   input: z.object({
     ...mirrorSearchFilters,

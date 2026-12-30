@@ -53,6 +53,7 @@ const extraMetadata = {
   contributors: null,
   contents: null,
   edition: null,
+  files: null,
   release_date: null,
   series: null,
   source_imprint: null,
@@ -84,6 +85,15 @@ const mockBook = {
   source_notes: null,
 };
 
+const extraOutputMetadata = {
+  files_total: null as number | null,
+  files_offset: 0,
+  files_next_offset: null as number | null,
+};
+const mockOutput = {
+  ...mockBook,
+  ...extraOutputMetadata,
+};
 beforeEach(() => {
   vi.clearAllMocks();
 });
@@ -150,6 +160,7 @@ describe('gutenbergGetBook', () => {
       alternative_titles: list,
       contributors: list,
       series: list,
+      files: list,
       authors: [{ ...mockBook.authors[0]!, aliases: list }],
     });
     const result = await runToolContract(gutenbergGetBook, { id: 84 });
@@ -158,6 +169,10 @@ describe('gutenbergGetBook', () => {
       alternative_titles: list,
       contributors: list,
       series: list,
+      files: list,
+      files_total: list === null ? null : 0,
+      files_offset: 0,
+      files_next_offset: null,
       edition: null,
       authors: [{ aliases: list, webpage: null }],
       release_date: null,
@@ -166,7 +181,14 @@ describe('gutenbergGetBook', () => {
       contents: null,
     });
     const text = readBack(contentText(result)).text;
-    for (const label of ['LCC', 'Alternative titles', 'Contributors', 'Series', 'Author 1 aliases'])
+    for (const label of [
+      'LCC',
+      'Alternative titles',
+      'Contributors',
+      'Series',
+      'Author 1 aliases',
+      'Files',
+    ])
       expect(text).toContain(`${label}: ${list === null ? 'Not available' : 'None'}`);
     for (const label of ['Release date', 'Source imprint', 'Reading ease', 'Contents'])
       expect(text).toContain(`${label}: Not available`);
@@ -314,9 +336,118 @@ describe('gutenbergGetBook', () => {
     expect(result.copyright).toBeNull();
   });
 
+  describe('files paging (#103)', () => {
+    const makeFiles = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        url: `https://www.gutenberg.org/files/19466/track-${String(i).padStart(3, '0')}.mp3`,
+        mime_type: 'audio/mpeg',
+        size_bytes: i === 0 ? 0 : i === 1 ? null : i * 1024,
+      }));
+
+    it('pages a 250-file record across first, second, last, exact-cap, and past-end offsets', async () => {
+      const files = makeFiles(250);
+      mockGutendexService.getBook.mockResolvedValue({ ...mockBook, files });
+
+      const page1 = await runToolContract(gutenbergGetBook, { id: 19466 });
+      expect(page1.isError).toBeFalsy();
+      expect(page1.structuredContent).toMatchObject({
+        files: files.slice(0, 100),
+        files_total: 250,
+        files_offset: 0,
+        files_next_offset: 100,
+      });
+      const text1 = readBack(contentText(page1)).text;
+      expect(text1).toContain('Files (showing 100 of 250, offset 0):');
+      expect(text1).toContain('audio/mpeg | 0 bytes');
+      expect(text1).toContain('audio/mpeg | Size: Not available');
+      expect(text1).toContain('audio/mpeg | 2048 bytes');
+      expect(text1).toContain('files_offset: 100');
+
+      const page2 = await runToolContract(gutenbergGetBook, { id: 19466, files_offset: 100 });
+      expect(page2.structuredContent).toMatchObject({
+        files: files.slice(100, 200),
+        files_total: 250,
+        files_offset: 100,
+        files_next_offset: 200,
+      });
+      expect(readBack(contentText(page2)).text).toContain('files_offset: 200');
+
+      const page3 = await runToolContract(gutenbergGetBook, { id: 19466, files_offset: 200 });
+      expect(page3.structuredContent).toMatchObject({
+        files: files.slice(200),
+        files_total: 250,
+        files_offset: 200,
+        files_next_offset: null,
+      });
+      const text3 = readBack(contentText(page3)).text;
+      expect(text3).toContain('Files (showing 50 of 250, offset 200):');
+      expect(text3).not.toContain('More files available');
+
+      const pastEnd = await runToolContract(gutenbergGetBook, { id: 19466, files_offset: 300 });
+      expect(pastEnd.structuredContent).toMatchObject({
+        files: [],
+        files_total: 250,
+        files_offset: 300,
+        files_next_offset: null,
+      });
+      expect(readBack(contentText(pastEnd)).text).toContain(
+        'Files (showing 0 of 250, offset 300): None',
+      );
+    });
+
+    it('sets files_next_offset to null when the last page ends exactly on the 100-file cap', async () => {
+      const files = makeFiles(200);
+      mockGutendexService.getBook.mockResolvedValue({ ...mockBook, files });
+
+      const last = await runToolContract(gutenbergGetBook, { id: 19466, files_offset: 100 });
+      expect(last.structuredContent).toMatchObject({
+        files: files.slice(100, 200),
+        files_total: 200,
+        files_offset: 100,
+        files_next_offset: null,
+      });
+      expect(readBack(contentText(last)).text).not.toContain('More files available');
+
+      const atEnd = await runToolContract(gutenbergGetBook, { id: 19466, files_offset: 200 });
+      expect(atEnd.structuredContent).toMatchObject({
+        files: [],
+        files_total: 200,
+        files_offset: 200,
+        files_next_offset: null,
+      });
+    });
+
+    it('preserves files: null without inventing 0 and echoes a non-zero offset', async () => {
+      mockGutendexService.getBook.mockResolvedValue({ ...mockBook, files: null });
+
+      const result = await runToolContract(gutenbergGetBook, { id: 1342, files_offset: 50 });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        files: null,
+        files_total: null,
+        files_offset: 50,
+        files_next_offset: null,
+      });
+      const text = readBack(contentText(result)).text;
+      expect(text).toContain('Files (offset 50): Not available');
+      expect(text).not.toContain('of 0');
+    });
+
+    it('rejects negative or non-integer files_offset with InvalidParams', async () => {
+      for (const bad of [-1, 1.5]) {
+        const result = await runToolContract(gutenbergGetBook, { id: 1342, files_offset: bad });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: { code: JsonRpcErrorCode.InvalidParams },
+        });
+      }
+    });
+  });
+
   describe('format()', () => {
     const fullOutput = {
       ...extraMetadata,
+      ...extraOutputMetadata,
       id: 1342,
       title: 'Pride and Prejudice',
       authors: mockBook.authors,
@@ -541,7 +672,7 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
   /** The page a reader should get, written from the raw values instead of from format(). */
   function wantPage(book: BookOutput): string {
     const list = (values: string[]) => (values.length > 0 ? values.join('; ') : 'None');
-    const summary = `Summary: ${lf(book.summary ?? 'Not available')}`;
+    const summary = `Summary: ${book.summary ?? 'Not available'}`;
     const additional = book.summaries.filter((s) => s !== book.summary);
     const additionalLine =
       additional.length > 0
@@ -549,6 +680,50 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
         : 'Additional summaries: None';
     const notes = book.source_notes;
     const mimes = Object.keys(book.formats);
+    const filesSection = (() => {
+      if (book.files === null) {
+        return [
+          book.files_offset > 0
+            ? `Files (offset ${book.files_offset}): Not available`
+            : 'Files: Not available',
+        ];
+      }
+      if (book.files.length === 0 && book.files_total === 0) {
+        return [
+          book.files_offset > 0
+            ? `Files (0 total, offset ${book.files_offset}): None`
+            : 'Files: None',
+        ];
+      }
+      if (book.files.length === 0) {
+        return [
+          `Files (showing 0 of ${book.files_total ?? 'unknown'}, offset ${book.files_offset}): None`,
+        ];
+      }
+      const items = book.files.map((file) => {
+        const protocol = URL.parse(file.url)?.protocol;
+        const isWeb = !/[\r\n]/.test(file.url) && (protocol === 'http:' || protocol === 'https:');
+        const target = isWeb
+          ? file.mime_type
+          : file.mime_type === ''
+            ? file.url
+            : `${file.mime_type} (${file.url})`;
+        const size =
+          file.size_bytes === null
+            ? 'Size: Not available'
+            : `${file.size_bytes} ${file.size_bytes === 1 ? 'byte' : 'bytes'}`;
+        return `${target} | ${size}`;
+      });
+      return [
+        `Files (showing ${book.files.length} of ${book.files_total ?? 'unknown'}, offset ${book.files_offset}):`,
+        items.join('\n'),
+        ...(book.files_next_offset !== null
+          ? [
+              `More files available; call gutenberg_get_book with files_offset: ${book.files_next_offset}.`,
+            ]
+          : []),
+      ];
+    })();
     return [
       book.title,
       [
@@ -574,10 +749,11 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
       ...(notes?.length
         ? [`${summary}\nSource notes:`, lf(notes.join('\n')), additionalLine]
         : [`${summary}\nSource notes: ${notes ? 'None' : 'Not available'}\n${additionalLine}`]),
-      ...(additional.length > 0 ? [lf(additional.join('\n'))] : []),
+      ...(additional.length > 0 ? [additional.join('\n')] : []),
       'Contents: Not available',
       'Plain text available: Yes | Readable: Yes — use gutenberg_get_text',
       ...(mimes.length > 0 ? ['Formats:', mimes.join('\n')] : ['Formats: None']),
+      ...filesSection,
     ].join('\n\n');
   }
 
@@ -602,7 +778,7 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
     ['the summary', { summary: ACTIVE_MARKDOWN, summaries: [ACTIVE_MARKDOWN] }],
     ['an additional summary', { summary: 'First.', summaries: ['First.', ACTIVE_MARKDOWN] }],
   ])('reads %s back unchanged', (_slot, change) => {
-    const book = { ...mockBook, ...change };
+    const book = { ...mockOutput, ...change };
     expect(read(book).text).toBe(wantPage(book));
   });
 
@@ -638,13 +814,13 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
     const result = await runToolContract(gutenbergGetBook, { id });
     expect(result.structuredContent).toMatchObject(change);
     const text = readBack(contentText(result)).text;
-    expect(text).toContain(wantPage(book));
+    expect(text).toContain(wantPage({ ...mockOutput, ...book }));
     expect(text).toContain('Catalog source: mirror\nCatalog as of: null');
   });
 
   it('leaves a value with nothing to encode byte-identical', () => {
     const text = render({
-      ...mockBook,
+      ...mockOutput,
       authors: [austen],
       subjects: ['Love stories -- Fiction'],
       bookshelves: [],
@@ -663,7 +839,7 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
       'Wikipedia page about this book: https://en.wikipedia.org/wiki/Symphony_No._5_(Beethoven)';
 
     it('keeps a note URL verbatim in the raw text (117)', () => {
-      expect(render({ ...mockBook, source_notes: [wikipedia] })).toContain(
+      expect(render({ ...mockOutput, source_notes: [wikipedia] })).toContain(
         'https://en.wikipedia.org/wiki/Symphony_No._5_(Beethoven)',
       );
     });
@@ -675,7 +851,7 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
         'Wikipedia page about this book: https://en.wikipedia.org/wiki/United_States_Declaration_of_Independence',
         declaration,
       ];
-      const code = read({ ...mockBook, source_notes: notes }).blocks.filter(
+      const code = read({ ...mockOutput, source_notes: notes }).blocks.filter(
         (block) => block.kind === 'code',
       );
       expect(code).toEqual([
@@ -689,7 +865,7 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
 
     it('holds a backtick run and a tilde fence inside the block', () => {
       const notes = ['```\ninside\n```', '~~~', '````` *five*'];
-      const doc = read({ ...mockBook, source_notes: notes });
+      const doc = read({ ...mockOutput, source_notes: notes });
       expect(doc.blocks.filter((block) => block.kind === 'code').map((b) => b.text)).toEqual([
         notes.join('\n'),
       ]);
@@ -703,7 +879,7 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
       '"The Blue Fairy Book" by Andrew Lang is a collection of fairy tales published in 1889.\n\nThis groundbreaking volume launched a revolutionary series.';
 
     it('holds a blank line in one paragraph (503)', () => {
-      const doc = read({ ...mockBook, summary: withBlankLine, summaries: [withBlankLine] });
+      const doc = read({ ...mockOutput, summary: withBlankLine, summaries: [withBlankLine] });
       expect(doc.blocks).toContainEqual({
         container: undefined,
         kind: 'paragraph',
@@ -713,7 +889,7 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
 
     it('keeps a blank line inside its list item as an additional summary', () => {
       const doc = read({
-        ...mockBook,
+        ...mockOutput,
         summary: 'First.',
         summaries: ['First.', withBlankLine, 'Last.'],
         formats: {},
@@ -727,7 +903,7 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
     it('keeps lines that read as block syntax inside the list item past the first break', () => {
       const blocky = 'one\n\n2. two\n- three\n> four\n# five\n    six\n```\n---\n\n\nseven';
       const doc = read({
-        ...mockBook,
+        ...mockOutput,
         summary: 'First.',
         summaries: ['First.', blocky, 'Last.'],
         formats: {},
@@ -742,7 +918,7 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
 
   describe('formats', () => {
     it('parses each entry to a link: the MIME key as text, the URL as destination', () => {
-      expect(read(mockBook).links).toEqual([
+      expect(read(mockOutput).links).toEqual([
         {
           href: 'https://www.gutenberg.org/ebooks/1342.txt.utf-8',
           label: 'text/plain; charset=utf-8',
@@ -757,7 +933,7 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
 
     it('keeps a URL holding spaces and parentheses as one destination', () => {
       const url = 'https://www.gutenberg.org/files/1/a b (c).pdf';
-      expect(read({ ...mockBook, formats: { 'application/pdf': url } }).links).toEqual([
+      expect(read({ ...mockOutput, formats: { 'application/pdf': url } }).links).toEqual([
         { href: url, label: 'application/pdf' },
       ]);
     });
@@ -765,7 +941,7 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
     it.each(['javascript:alert(1)', 'data:text/html,x', '/files/1.txt', 'not a url'])(
       'renders %s as literal text with no link',
       (url) => {
-        const doc = read({ ...mockBook, formats: { 'text/html': url } });
+        const doc = read({ ...mockOutput, formats: { 'text/html': url } });
         expect(doc.links).toEqual([]);
         expect(doc.blocks).toContainEqual({
           container: 'list',
@@ -776,13 +952,103 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
     );
 
     it('states an empty map like every other empty collection (69279)', () => {
-      const text = render({ ...mockBook, formats: {} });
+      const text = render({
+        ...mockOutput,
+        formats: {},
+        files: [],
+        files_total: 0,
+        files_offset: 0,
+        files_next_offset: null,
+      });
       expect(text).toContain('**Formats:** None');
-      expect(text.trimEnd().endsWith('**Formats:** None')).toBe(true);
+      expect(text).toContain('**Files:** None');
+      expect(text.trimEnd().endsWith('**Files:** None')).toBe(true);
     });
   });
 
-  it('reads any metadata back through the assembled page, joins included', () => {
+  describe('files read-back (#103)', () => {
+    it('renders links with spaces/parentheses, byte sizes, null size, and non-http(s) URLs cleanly', () => {
+      const spaced = 'https://www.gutenberg.org/files/1/a b (c).mp3';
+      const book: BookOutput = {
+        ...mockOutput,
+        formats: {},
+        files: [
+          { mime_type: 'audio/mpeg', url: spaced, size_bytes: 0 },
+          { mime_type: 'text/plain', url: 'https://x.test/one.txt', size_bytes: 1 },
+          { mime_type: ACTIVE_MARKDOWN, url: 'https://x.test/track.ogg', size_bytes: null },
+          { mime_type: 'text/html', url: 'javascript:alert(1)', size_bytes: 42 },
+          { mime_type: 'text/plain', url: '/files/1.txt', size_bytes: 99 },
+        ],
+        files_total: 108,
+        files_offset: 0,
+        files_next_offset: 100,
+      };
+      const doc = read(book);
+      expect(doc.links).toEqual([
+        { href: spaced, label: 'audio/mpeg' },
+        { href: 'https://x.test/one.txt', label: 'text/plain' },
+        { href: 'https://x.test/track.ogg', label: ACTIVE_MARKDOWN },
+      ]);
+      expect(doc.text).toBe(wantPage(book));
+      expect(doc.text).toContain('text/plain | 1 byte\n');
+      expect(doc.blocks.at(-1)).toEqual({
+        container: undefined,
+        kind: 'paragraph',
+        text: 'More files available; call gutenberg_get_book with files_offset: 100.',
+      });
+    });
+
+    it('reads any hostile file list, size_bytes, and paging state back cleanly', async () => {
+      const fileEntry = fc.record({
+        mime_type: hostileLine,
+        url: fc.oneof(
+          hostileLine.map((path) => `https://x.test/${path}`),
+          fc.constantFrom('javascript:alert(1)', 'data:text/html,x', '/files/1.txt', 'not a url'),
+        ),
+        size_bytes: fc.constantFrom(null, 0, 1, 12345, 9007199254740991),
+      });
+      const filesState = fc.oneof(
+        fc.record({
+          files: fc.constant(null),
+          files_total: fc.constant(null),
+          files_offset: fc.constantFrom(0, 100),
+          files_next_offset: fc.constant(null),
+        }),
+        fc.record({
+          files: fc.constant<NonNullable<BookOutput['files']>>([]),
+          files_total: fc.constantFrom(0, 108),
+          files_offset: fc.constantFrom(0, 200),
+          files_next_offset: fc.constant(null),
+        }),
+        fc
+          .tuple(
+            fc.array(fileEntry, { minLength: 1, maxLength: 4 }),
+            fc.constantFrom(0, 100),
+            fc.boolean(),
+          )
+          .map(([files, offset, hasMore]) => ({
+            files,
+            files_total: offset + files.length + (hasMore ? 50 : 0),
+            files_offset: offset,
+            files_next_offset: hasMore ? offset + files.length : null,
+          })),
+      );
+      await fc.assert(
+        fc.property(filesState, (state) => {
+          const generated: BookOutput = { ...mockOutput, formats: {}, ...state };
+          const doc = read(generated);
+          expect(doc.text).toBe(wantPage(generated));
+          const expectedLinks = (state.files ?? [])
+            .filter((f) => f.url.startsWith('https://'))
+            .map((f) => ({ href: f.url, label: f.mime_type }));
+          expect(doc.links).toEqual(expectedLinks);
+        }),
+        PROPERTY_RUNS,
+      );
+    });
+  });
+
+  it('reads any metadata back through the assembled page, joins included', async () => {
     const name = fc.record({
       name: hostileLine,
       birth_year: fc.constantFrom(null, 1775),
@@ -806,8 +1072,8 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
         summaries: fc.array(hostileText, { maxLength: 3 }),
         source_notes: fc.option(fc.array(note, { maxLength: 3 }), { nil: null }),
       })
-      .map((fields) => ({ ...mockBook, ...fields, summary: fields.summaries[0] ?? null }));
-    fc.assert(
+      .map((fields) => ({ ...mockOutput, ...fields, summary: fields.summaries[0] ?? null }));
+    await fc.assert(
       fc.property(book, (generated) => {
         expect(read(generated).text).toBe(wantPage(generated));
       }),
@@ -815,11 +1081,11 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
     );
   });
 
-  it('reads any MIME key and http(s) URL back as a link', () => {
-    fc.assert(
+  it('reads any MIME key and http(s) URL back as a link', async () => {
+    await fc.assert(
       fc.property(hostileLine, hostileLine, (mime, path) => {
         const url = `https://x.test/${path}`;
-        expect(read({ ...mockBook, formats: { [mime]: url } }).links).toEqual([
+        expect(read({ ...mockOutput, formats: { [mime]: url } }).links).toEqual([
           { href: url, label: mime },
         ]);
       }),
@@ -829,7 +1095,7 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
 
   it('leaves a multi-value list with nothing to encode byte-identical', () => {
     const text = render({
-      ...mockBook,
+      ...mockOutput,
       subjects: ['Love stories -- Fiction', 'England -- Fiction'],
     });
     expect(text).toContain('**Subjects:** Love stories -- Fiction; England -- Fiction');
@@ -852,7 +1118,7 @@ describe('gutenbergGetBook — content[] reads back as structuredContent', () =>
     ['a value of whitespace', [' ', 'b']],
     ['edge whitespace on the last value', ['a', 'b  ']],
   ])('reads %s back through the subject and bookshelf separator', (_case, values) => {
-    const book = { ...mockBook, subjects: values, bookshelves: values };
+    const book = { ...mockOutput, subjects: values, bookshelves: values };
     expect(read(book).text).toBe(wantPage(book));
   });
 });
@@ -959,6 +1225,79 @@ describe('gutenbergGetBook — per-book RDF lookup', () => {
     expect(clientText(result)).toContain(note);
     expect(clientText(result)).toContain('Catalog source: rdf\nCatalog as of: null');
     expect(http.calls.map((call) => call.request.url)).toEqual([rdfUrl(79964)]);
+  });
+
+  it('pages all 108 files of audiobook 19466 across calls with one upstream RDF fetch (#103)', async () => {
+    http.route({ match: rdfUrl(19466), respond: () => new Response(readRdf(19466)) });
+    /** Share one tenant state across all three pages, as a running server shares core.storage. */
+    const ctx = createMockContext({ errors: gutenbergGetBook.errors });
+
+    const page1 = gutenbergGetBook.output.parse(
+      await gutenbergGetBook.handler(gutenbergGetBook.input.parse({ id: 19466 }), ctx),
+    );
+    expect(page1.files).toHaveLength(100);
+    expect(page1.files_total).toBe(108);
+    expect(page1.files_offset).toBe(0);
+    expect(page1.files_next_offset).toBe(100);
+    expect(page1.formats['audio/mpeg']).toBe(
+      'https://www.gutenberg.org/files/19466/19466-mp3/19466-mp3-00.mp3',
+    );
+    const text1 = readBack((gutenbergGetBook.format!(page1)[0] as { text: string }).text).text;
+    expect(text1).toContain('Files (showing 100 of 108, offset 0):');
+    expect(text1).toContain(
+      'More files available; call gutenberg_get_book with files_offset: 100.',
+    );
+
+    const page2 = gutenbergGetBook.output.parse(
+      await gutenbergGetBook.handler(
+        gutenbergGetBook.input.parse({ id: 19466, files_offset: 100 }),
+        ctx,
+      ),
+    );
+    expect(page2.files).toHaveLength(8);
+    expect(page2.files_total).toBe(108);
+    expect(page2.files_offset).toBe(100);
+    expect(page2.files_next_offset).toBeNull();
+    expect(page2.files?.filter((f) => f.mime_type === 'application/zip')).toHaveLength(4);
+    const text2 = readBack((gutenbergGetBook.format!(page2)[0] as { text: string }).text).text;
+    expect(text2).toContain('Files (showing 8 of 108, offset 100):');
+    expect(text2).not.toContain('More files available');
+
+    const pastEnd = gutenbergGetBook.output.parse(
+      await gutenbergGetBook.handler(
+        gutenbergGetBook.input.parse({ id: 19466, files_offset: 200 }),
+        ctx,
+      ),
+    );
+    expect(pastEnd).toMatchObject({
+      files: [],
+      files_total: 108,
+      files_offset: 200,
+      files_next_offset: null,
+    });
+    const text3 = readBack((gutenbergGetBook.format!(pastEnd)[0] as { text: string }).text).text;
+    expect(text3).toContain('Files (showing 0 of 108, offset 200): None');
+
+    /** All three pages share the single cached v4 record — zero extra upstream requests. */
+    expect(http.calls.map((call) => call.request.url)).toEqual([rdfUrl(19466)]);
+    expect(await ctx.state.get('gutenberg/book/v4/19466')).not.toBeNull();
+  });
+
+  it('returns files: [] and files_total: 0 on a 0-file RDF record (69279) (#103)', async () => {
+    http.route({ match: rdfUrl(69279), respond: () => new Response(readRdf(69279)) });
+
+    const result = await runToolContract(gutenbergGetBook, { id: 69279 });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      id: 69279,
+      formats: {},
+      files: [],
+      files_total: 0,
+      files_offset: 0,
+      files_next_offset: null,
+    });
+    expect(clientText(result)).toContain('Formats: None\n\nFiles: None');
+    expect(http.calls).toHaveLength(1);
   });
 
   it('fails an ID with no RDF record as not_found after one request', async () => {

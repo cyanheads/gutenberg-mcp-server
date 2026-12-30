@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gutenbergBrowsePopular } from '@/mcp-server/tools/definitions/gutenberg-browse-popular.tool.js';
 import { gutenbergGetBook } from '@/mcp-server/tools/definitions/gutenberg-get-book.tool.js';
 import { gutenbergSearchBooks } from '@/mcp-server/tools/definitions/gutenberg-search-books.tool.js';
+import { LANGUAGE_CODE_MESSAGE } from '@/mcp-server/tools/discovery-criteria.js';
 import {
   type CatalogMirrorService,
   initCatalogMirrorService,
@@ -51,6 +52,7 @@ const fixture = (id: number, overrides: Partial<Book> = {}): Book => ({
   series: null,
   source_imprint: null,
   lcc: null,
+  files: null,
   formats: { 'text/plain; charset=utf-8': 'https://mirror.test/book.txt' },
   has_plain_text: true,
   is_readable: true,
@@ -2165,5 +2167,476 @@ describe('initial-run phrases, word-boundary phrases, punctuation trimming, and 
     expect(noticeOf(browseEmpty)).toContain(
       'Catalog media types are Text, Sound, Dataset, Image, MovingImage, Collection and StillImage.',
     );
+  });
+});
+
+describe('initial-run boundaries (#102) and language alias (#104) across mirror and live discovery', () => {
+  const rawArgs = (args: Record<string, unknown>): Record<string, unknown> => args;
+
+  beforeEach(async () => {
+    await seed([
+      fixture(10410, {
+        title: 'The Lightning Conductor',
+        authors: [
+          person('Williamson, C. N. (Charles Norris)', 1859, 1920),
+          person('Williamson, A. M. (Alice Muriel)', 1869, 1933),
+        ],
+        languages: ['en'],
+      }),
+      fixture(11016, {
+        title: 'The Princess Passes',
+        authors: [
+          person('Williamson, C. N. (Charles Norris)', 1859, 1920),
+          person('Williamson, A. M. (Alice Muriel)', 1869, 1933),
+        ],
+        languages: ['en'],
+      }),
+      fixture(22589, {
+        title: 'Jubilation, U.S.A.',
+        authors: [person('Vandenburg, G. L.', null, null)],
+        languages: ['en'],
+      }),
+      fixture(18468, {
+        title: 'The Fife and Forfar Yeomanry, and 14th (F. & F. Yeo.) Battn. R.H. 1914-1919',
+        authors: [person('Ogilvie, D. Douglas', null, null)],
+        languages: ['en'],
+      }),
+      fixture(13219, {
+        title: 'Histoire des écoles',
+        authors: [
+          person('Brasier, L. (Léon)', null, null),
+          person('Brunet, J. L. (J. Louis)', null, null),
+        ],
+        languages: ['fr'],
+      }),
+      fixture(1317, {
+        title: 'Saltbush Bill, J. P.',
+        authors: [person('Paterson, A. B. (Andrew Barton)', 1864, 1941)],
+        languages: ['en'],
+      }),
+      fixture(22028, {
+        title: 'The War Service of the 1/4 Royal Berkshire Regiment (T. F.)',
+        authors: [person('Cruttwell, C. R. M. F. (Charles Robert Mowbray Fraser)', 1887, 1941)],
+        languages: ['en'],
+      }),
+      fixture(30001, {
+        title: 'S.O.S. in U.S.A. — D.D. Anthology',
+        authors: [
+          person('Wells, H. G.', 1866, 1946),
+          person('Tolkien, J. R. R.', 1892, 1973),
+          person('Hoffmann, E. T. A.', 1776, 1822),
+          person('Huysmans, J.-K.', 1848, 1907),
+        ],
+        translators: [
+          person('Wells, H. G.', 1866, 1946),
+          person('Brunet, J. L. (J. Louis)', null, null),
+          person('Tolkien, J. R. R.', 1892, 1973),
+          person('Hoffmann, E. T. A.', 1776, 1822),
+          person('Huysmans, J.-K.', 1848, 1907),
+        ],
+        editors: [
+          person('Wells, H. G.', 1866, 1946),
+          person('Williamson, C. N.', 1859, 1920),
+          person('Williamson, A. M.', 1869, 1933),
+          person('Tolkien, J. R. R.', 1892, 1973),
+          person('Hoffmann, E. T. A.', 1776, 1822),
+          person('Huysmans, J.-K.', 1848, 1907),
+        ],
+        contributors: [
+          { ...person('Wells, H. G.', 1866, 1946), role: 'Illustrator' },
+          { ...person('Brunet, J. L. (J. Louis)', null, null), role: 'Commentator' },
+          { ...person('Tolkien, J. R. R.', 1892, 1973), role: 'Author of introduction' },
+          { ...person('Hoffmann, E. T. A.', 1776, 1822), role: 'Illustrator' },
+          { ...person('Huysmans, J.-K.', 1848, 1907), role: 'Annotator' },
+        ],
+        languages: ['de'],
+        download_count: 50,
+      }),
+      fixture(30002, {
+        title: 'Faust',
+        authors: [person('Goethe, Johann Wolfgang von', 1749, 1832)],
+        languages: ['de'],
+        download_count: 100,
+      }),
+      fixture(30003, {
+        title: 'Beowulf',
+        authors: [person('Anonymous', null, null)],
+        languages: ['ang'],
+        download_count: 80,
+      }),
+      fixture(30004, {
+        title: 'Old English Homilies',
+        authors: [person('Anonymous', null, null)],
+        languages: ['ang'],
+        download_count: 60,
+      }),
+      fixture(30005, {
+        title: 'The Forme of Cury',
+        authors: [person('Pegge, Samuel', 1704, 1796)],
+        languages: ['enm'],
+        download_count: 40,
+      }),
+    ]);
+  });
+
+  it('matches every #102 separated-initial query and preserves #94/#95 forms across all five word filters', async () => {
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: 'C. N. & A. M. Williamson' })),
+    ).toEqual([10410, 11016]);
+    expect(
+      bookIds(
+        await runToolContract(gutenbergSearchBooks, {
+          query: 'C. N. Williamson, A. M. Williamson',
+        }),
+      ),
+    ).toEqual([10410, 11016]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { query: 'C. N. , A. M. Williamson' })),
+    ).toEqual([10410, 11016]);
+    expect(
+      bookIds(
+        await runToolContract(gutenbergSearchBooks, {
+          query: 'Jubilation, U.S.A. G. L. Vandenburg',
+        }),
+      ),
+    ).toEqual([22589]);
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, { query: 'G. L. U.S.A.' }))).toEqual(
+      [22589],
+    );
+    expect(
+      bookIds(
+        await runToolContract(gutenbergSearchBooks, {
+          query: 'The Fife and Forfar Yeomanry, and 14th (F. & F. Yeo.) Battn. R.H. 1914-1919',
+        }),
+      ),
+    ).toEqual([18468]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { author: 'Brunet, J. L. (J. Louis)' })),
+    ).toEqual([13219]);
+    const saltbush = await runToolContract(gutenbergSearchBooks, {
+      query: '"Saltbush Bill, J. P." A. B. Paterson',
+    });
+    expect(bookIds(saltbush)).toEqual([1317]);
+    expect(contentText(saltbush)).toContain('[1317]');
+    expect(
+      bookIds(
+        await runToolContract(gutenbergSearchBooks, {
+          query:
+            '"The War Service of the 1/4 Royal Berkshire Regiment (T. F.)" C. R. M. F. Cruttwell',
+        }),
+      ),
+    ).toEqual([22028]);
+
+    // #102 boundary rules work across translator, editor, and contributor filters too.
+    expect(
+      bookIds(
+        await runToolContract(gutenbergSearchBooks, { translator: 'Brunet, J. L. (J. Louis)' }),
+      ),
+    ).toEqual([30001]);
+    expect(
+      bookIds(await runToolContract(gutenbergSearchBooks, { editor: 'C. N. & A. M. Williamson' })),
+    ).toEqual([30001]);
+    expect(
+      bookIds(
+        await runToolContract(gutenbergSearchBooks, { contributor: 'Brunet, J. L. (J. Louis)' }),
+      ),
+    ).toEqual([30001]);
+
+    // #94/#95 forms stay intact across query and all four person word filters.
+    for (const q of ['S.O.S.', 'S. O. S.', 'D.D.', 'D. D.']) {
+      expect(bookIds(await runToolContract(gutenbergSearchBooks, { query: q }))).toEqual([30001]);
+    }
+    for (const q of ['U.S.A.', 'U. S. A.']) {
+      expect(bookIds(await runToolContract(gutenbergSearchBooks, { query: q }))).toEqual([
+        30001, 22589,
+      ]);
+    }
+    for (const filter of ['query', 'author', 'contributor', 'translator', 'editor'] as const) {
+      for (const form of [
+        'H.G. Wells',
+        'H.G.Wells',
+        'H. G. Wells',
+        '(H. G. Wells)',
+        'J.R.R. Tolkien',
+        'E.T.A. Hoffmann',
+        'J.-K. Huysmans',
+      ]) {
+        expect(bookIds(await runToolContract(gutenbergSearchBooks, { [filter]: form }))).toEqual([
+          30001,
+        ]);
+      }
+    }
+
+    // Combined: #80 blank sort + #104 language alias + #102 quoted initials + #95 retry punctuation.
+    const combined = await runToolContract(
+      gutenbergSearchBooks,
+      rawArgs({
+        query: '“Saltbush Bill, J. P.” A. B. Paterson?',
+        sort: '',
+        language: 'en',
+        limit: 5,
+      }),
+    );
+    expect(combined.isError).toBeFalsy();
+    expect(bookIds(combined)).toEqual([1317]);
+    expect(combined.structuredContent).toMatchObject({
+      effectiveCriteria: {
+        query: '“Saltbush Bill, J. P.” A. B. Paterson',
+        languages: ['en'],
+        sort: 'popular',
+        page: 1,
+      },
+    });
+    expect(noticeOf(combined)).toContain("?, !, and '");
+    expect(http.calls).toHaveLength(0);
+
+    // Phase 4 fix-round regressions: bare dash/accent separators survive normalizeSearchParams()
+    // into mirror matching across all five word filters, and #95 sentence-punctuation retries
+    // preserve initial-run boundaries and balanced outer delimiters.
+    for (const separator of ['-', '—', '–', '--', '\u0301']) {
+      expect(
+        bookIds(
+          await runToolContract(gutenbergSearchBooks, {
+            query: `C. N. ${separator} A. M. Williamson`,
+          }),
+        ),
+      ).toEqual([10410, 11016]);
+      expect(
+        bookIds(
+          await runToolContract(gutenbergSearchBooks, {
+            editor: `C. N. ${separator} A. M. Williamson`,
+          }),
+        ),
+      ).toEqual([30001]);
+    }
+    expect(
+      bookIds(
+        await runToolContract(gutenbergSearchBooks, {
+          query: 'Saltbush Bill, J. P. — A. B. Paterson',
+        }),
+      ),
+    ).toEqual([1317]);
+    expect(
+      bookIds(
+        await runToolContract(gutenbergSearchBooks, {
+          author: 'Brunet, J. L. — J. Louis',
+        }),
+      ),
+    ).toEqual([13219]);
+    expect(
+      bookIds(
+        await runToolContract(gutenbergSearchBooks, {
+          translator: 'Brunet, J. L. — J. Louis',
+        }),
+      ),
+    ).toEqual([30001]);
+    expect(
+      bookIds(
+        await runToolContract(gutenbergSearchBooks, {
+          contributor: 'Brunet, J. L. — J. Louis',
+        }),
+      ),
+    ).toEqual([30001]);
+
+    // #95 retries keep punctuation boundaries intact and echo balanced outer quotes/parens.
+    const singleQuoted = await runToolContract(gutenbergSearchBooks, {
+      query: "'Saltbush Bill, J. P.' A. B. Paterson",
+    });
+    expect(bookIds(singleQuoted)).toEqual([1317]);
+    expect(noticeOf(singleQuoted)).toContain("?, !, and '");
+
+    const bangQuoted = await runToolContract(gutenbergSearchBooks, {
+      query: '"Saltbush Bill, J. P.!" A. B. Paterson',
+    });
+    expect(bookIds(bangQuoted)).toEqual([1317]);
+    expect(bangQuoted.structuredContent).toMatchObject({
+      effectiveCriteria: { query: '"Saltbush Bill, J. P." A. B. Paterson' },
+    });
+
+    const queryMark = await runToolContract(gutenbergSearchBooks, {
+      query: 'Saltbush Bill, J. P.? A. B. Paterson',
+    });
+    expect(bookIds(queryMark)).toEqual([1317]);
+
+    const cruttwellQuoted = await runToolContract(gutenbergSearchBooks, {
+      query: "'The War Service of the 1/4 Royal Berkshire Regiment (T. F.)' C. R. M. F. Cruttwell",
+    });
+    expect(bookIds(cruttwellQuoted)).toEqual([22028]);
+    expect(cruttwellQuoted.structuredContent).toMatchObject({
+      effectiveCriteria: {
+        query: 'The War Service of the 1/4 Royal Berkshire Regiment (T. F.) C. R. M. F. Cruttwell',
+      },
+    });
+
+    const cruttwellBang = await runToolContract(gutenbergSearchBooks, {
+      query: '(T. F.)! C. R. M. F. Cruttwell',
+    });
+    expect(bookIds(cruttwellBang)).toEqual([22028]);
+    expect(cruttwellBang.structuredContent).toMatchObject({
+      effectiveCriteria: { query: '(T. F.) C. R. M. F. Cruttwell' },
+    });
+
+    for (const sep of ['!', '?']) {
+      expect(
+        bookIds(
+          await runToolContract(gutenbergSearchBooks, {
+            query: `C. N. ${sep} A. M. Williamson`,
+          }),
+        ),
+      ).toEqual([10410, 11016]);
+    }
+
+    // Combined dash separator + sentence-punctuation retry.
+    const dashRetry = await runToolContract(gutenbergSearchBooks, {
+      query: 'C. N. — A. M. Williamson?',
+    });
+    expect(bookIds(dashRetry)).toEqual([10410, 11016]);
+    expect(noticeOf(dashRetry)).toContain("?, !, and '");
+  });
+
+  it('aliases language to languages on both discovery tools across mirror and live paths without extra requests (#104)', async () => {
+    const searchScalar = await runToolContract(
+      gutenbergSearchBooks,
+      rawArgs({ query: 'faust', language: 'de' }),
+    );
+    expect(searchScalar.isError).toBeFalsy();
+    expect(bookIds(searchScalar)).toEqual([30002]);
+    expect(searchScalar.structuredContent).toMatchObject({
+      effectiveCriteria: { query: 'faust', languages: ['de'], sort: 'popular', page: 1 },
+    });
+    expect(contentText(searchScalar)).toContain('"languages":["de"]');
+
+    const searchArray = await runToolContract(
+      gutenbergSearchBooks,
+      rawArgs({ language: ['de', 'fr'], ids: [10410, 13219, 30001, 30002] }),
+    );
+    expect(bookIds(searchArray)).toEqual([30002, 30001, 13219]);
+    expect(searchArray.structuredContent).toMatchObject({
+      effectiveCriteria: { languages: ['de', 'fr'] },
+    });
+
+    for (const key of ['Language', 'LANGUAGE'] as const) {
+      const searchCase = await runToolContract(
+        gutenbergSearchBooks,
+        rawArgs({ query: 'faust', [key]: 'de' }),
+      );
+      expect(searchCase.isError).toBeFalsy();
+      expect(bookIds(searchCase)).toEqual([30002]);
+    }
+
+    const searchBlank = await runToolContract(
+      gutenbergSearchBooks,
+      rawArgs({ query: 'faust', language: '' }),
+    );
+    expect(searchBlank.isError).toBeFalsy();
+    expect(bookIds(searchBlank)).toEqual([30002]);
+    expect(
+      (searchBlank.structuredContent as { effectiveCriteria: { languages?: unknown } })
+        .effectiveCriteria.languages,
+    ).toBeUndefined();
+    expect(contentText(searchBlank)).not.toContain('"languages"');
+
+    // Three-letter codes: valid catalog code preserved, "eng" emits the "en" notice.
+    const searchEnm = await runToolContract(gutenbergSearchBooks, rawArgs({ language: 'enm' }));
+    expect(bookIds(searchEnm)).toEqual([30005]);
+    const searchEng = await runToolContract(gutenbergSearchBooks, rawArgs({ language: 'eng' }));
+    expect(searchEng.isError).toBeFalsy();
+    expect(bookIds(searchEng)).toEqual([]);
+    expect(noticeOf(searchEng)).toContain(
+      'Language codes match exactly: English is "en", not "eng".',
+    );
+    expect(contentText(searchEng)).toContain('English is "en", not "eng".');
+
+    // Browse emits canonical `languages` in continuation.arguments, never `language`.
+    const browseAng = await runToolContract(
+      gutenbergBrowsePopular,
+      rawArgs({ language: 'ang', limit: 1 }),
+    );
+    expect(browseAng.isError).toBeFalsy();
+    expect(bookIds(browseAng)).toEqual([30003]);
+    expect(browseAng.structuredContent).toMatchObject({
+      effectiveCriteria: { languages: ['ang'], sort: 'popular', page: 1 },
+      continuation: {
+        tool: 'gutenberg_search_books',
+        arguments: { languages: ['ang'], sort: 'popular', page: 2, limit: 1 },
+      },
+    });
+    expect(contentText(browseAng)).toContain('"languages":["ang"]');
+    expect(contentText(browseAng)).not.toContain('"language":');
+    const contArgs = (
+      browseAng.structuredContent as { continuation: { arguments: Record<string, unknown> } }
+    ).continuation.arguments;
+    expect(bookIds(await runToolContract(gutenbergSearchBooks, contArgs))).toEqual([30004]);
+
+    const browseEng = await runToolContract(gutenbergBrowsePopular, rawArgs({ language: 'eng' }));
+    expect(browseEng.isError).toBeFalsy();
+    expect(noticeOf(browseEng)).toContain(
+      'Language codes match exactly: English is "en", not "eng".',
+    );
+
+    // Invalid language forms and conflicts fail with -32602 and zero upstream requests.
+    for (const tool of [gutenbergSearchBooks, gutenbergBrowsePopular]) {
+      const tooLong = await runToolContract(tool, rawArgs({ language: ['english'] }));
+      expect(tooLong.isError).toBe(true);
+      expect(tooLong.structuredContent).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
+      expect(contentText(tooLong)).toContain(LANGUAGE_CODE_MESSAGE);
+
+      for (const bad of ['de,fr', 'english', '  ']) {
+        const invalid = await runToolContract(tool, rawArgs({ language: bad }));
+        expect(invalid.isError).toBe(true);
+        expect(invalid.structuredContent).toMatchObject({
+          error: { code: -32602, data: { reason: 'invalid_arguments' } },
+        });
+      }
+
+      for (const aliasKey of ['language', 'Language'] as const) {
+        const conflict = await runToolContract(
+          tool,
+          rawArgs({ [aliasKey]: 'de', languages: ['fr'] }),
+        );
+        expect(conflict.isError).toBe(true);
+        expect(conflict.structuredContent).toMatchObject({
+          error: {
+            code: -32602,
+            message: expect.stringContaining(`Unrecognized key: "${aliasKey}"`),
+            data: {
+              reason: 'invalid_arguments',
+              recovery: {
+                hint: expect.stringContaining(
+                  `${aliasKey} is an alias of languages; send one of them, not both.`,
+                ),
+              },
+            },
+          },
+        });
+        expect(contentText(conflict)).toContain(
+          `${aliasKey} is an alias of languages; send one of them, not both.`,
+        );
+      }
+    }
+    expect(http.calls).toHaveLength(0);
+
+    // Live fallback forwards aliased language in exactly one upstream request on both tools.
+    vi.spyOn(mirror, 'ready').mockResolvedValue(false);
+    answerLive([{ ...liveRecord, id: 30002, title: 'Faust', languages: ['de'] }]);
+    const liveSearch = await runToolContract(
+      gutenbergSearchBooks,
+      rawArgs({ query: 'faust', language: 'DE' }),
+    );
+    expect(liveSearch.isError).toBeFalsy();
+    expect(bookIds(liveSearch)).toEqual([30002]);
+    expect(http.calls).toHaveLength(1);
+    expect(new URL(http.calls[0]!.request.url).searchParams.get('languages')).toBe('de');
+
+    const liveBrowse = await runToolContract(
+      gutenbergBrowsePopular,
+      rawArgs({ language: 'DE', limit: 1 }),
+    );
+    expect(liveBrowse.isError).toBeFalsy();
+    expect(bookIds(liveBrowse)).toEqual([30002]);
+    expect(http.calls).toHaveLength(2);
+    expect(new URL(http.calls[1]!.request.url).searchParams.get('languages')).toBe('de');
   });
 });

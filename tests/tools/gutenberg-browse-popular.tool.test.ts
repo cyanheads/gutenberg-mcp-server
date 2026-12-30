@@ -3,7 +3,7 @@
  * @module tests/tools/gutenberg-browse-popular.tool.test
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import {
@@ -17,7 +17,10 @@ import {
 import * as fc from 'fast-check';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gutenbergBrowsePopular } from '@/mcp-server/tools/definitions/gutenberg-browse-popular.tool.js';
-import { unsearchableFilter } from '@/mcp-server/tools/discovery-criteria.js';
+import {
+  LANGUAGE_CODE_MESSAGE,
+  unsearchableFilter,
+} from '@/mcp-server/tools/discovery-criteria.js';
 import type { SearchParams } from '@/services/gutendex/types.js';
 import {
   ACTIVE_MARKDOWN,
@@ -384,6 +387,127 @@ describe('gutenbergBrowsePopular', () => {
     );
   });
 
+  it('aliases language to languages, keeps canonical continuation arguments, and preserves schema (#104)', async () => {
+    const rawArgs = (args: Record<string, unknown>): Record<string, unknown> => args;
+    mockGutendexService.searchBooks.mockResolvedValue({
+      source: 'live',
+      catalogAsOf: null,
+      books: [makeBook(1)],
+      totalCount: 5,
+      hasMore: true,
+      page: 1,
+    });
+
+    for (const [args, expectedLanguages] of [
+      [{ language: 'de', limit: 1 }, ['de']],
+      [{ language: ['de', 'fr'], limit: 1 }, ['de', 'fr']],
+      [{ Language: 'de', limit: 1 }, ['de']],
+      [{ LANGUAGE: 'de', limit: 1 }, ['de']],
+      [{ language: '', limit: 1 }, undefined],
+    ] as [Record<string, unknown>, string[] | undefined][]) {
+      mockGutendexService.searchBooks.mockClear();
+      const result = await runToolContract(gutenbergBrowsePopular, rawArgs(args));
+      expect(result.isError).toBeFalsy();
+      expect(mockGutendexService.searchBooks).toHaveBeenCalledTimes(1);
+      expect(mockGutendexService.searchBooks).toHaveBeenCalledWith(
+        expect.objectContaining({ languages: expectedLanguages }),
+        expect.anything(),
+      );
+      if (expectedLanguages) {
+        expect(result.structuredContent).toMatchObject({
+          effectiveCriteria: { languages: expectedLanguages },
+          continuation: {
+            tool: 'gutenberg_search_books',
+            arguments: { languages: expectedLanguages, sort: 'popular', page: 2, limit: 1 },
+          },
+        });
+        expect(contentText(result)).toContain(`"languages":${JSON.stringify(expectedLanguages)}`);
+        expect(contentText(result)).not.toContain('"language":');
+      } else {
+        expect(
+          (result.structuredContent as { effectiveCriteria: { languages?: unknown } })
+            .effectiveCriteria.languages,
+        ).toBeUndefined();
+        expect(contentText(result)).not.toContain('"languages"');
+        expect(contentText(result)).not.toContain('"language"');
+      }
+    }
+
+    mockGutendexService.searchBooks.mockResolvedValueOnce({
+      source: 'live',
+      catalogAsOf: null,
+      books: [],
+      totalCount: 0,
+      hasMore: false,
+      page: 1,
+    });
+    const eng = await runToolContract(gutenbergBrowsePopular, rawArgs({ language: 'eng' }));
+    expect(eng.isError).toBeFalsy();
+    expect(eng.structuredContent).toMatchObject({
+      effectiveCriteria: { languages: ['eng'] },
+      notice: expect.stringContaining('English is "en", not "eng".'),
+    });
+    expect(contentText(eng)).toContain('English is "en", not "eng".');
+
+    mockGutendexService.searchBooks.mockClear();
+    const badList = await runToolContract(
+      gutenbergBrowsePopular,
+      rawArgs({ language: ['english'] }),
+    );
+    expect(badList.isError).toBe(true);
+    expect(badList.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+    });
+    expect(contentText(badList)).toContain(LANGUAGE_CODE_MESSAGE);
+
+    for (const bad of ['de,fr', 'english', '  ']) {
+      const invalid = await runToolContract(gutenbergBrowsePopular, rawArgs({ language: bad }));
+      expect(invalid.isError).toBe(true);
+      expect(invalid.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+      });
+    }
+
+    for (const aliasKey of ['language', 'Language'] as const) {
+      const conflict = await runToolContract(
+        gutenbergBrowsePopular,
+        rawArgs({ [aliasKey]: 'de', languages: ['fr'] }),
+      );
+      expect(conflict.isError).toBe(true);
+      expect(conflict.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          message: expect.stringContaining(`Unrecognized key: "${aliasKey}"`),
+          data: {
+            reason: 'invalid_arguments',
+            recovery: {
+              hint: expect.stringContaining(
+                `${aliasKey} is an alias of languages; send one of them, not both.`,
+              ),
+            },
+          },
+        },
+      });
+      expect(contentText(conflict)).toContain(
+        `${aliasKey} is an alias of languages; send one of them, not both.`,
+      );
+    }
+    expect(mockGutendexService.searchBooks).not.toHaveBeenCalled();
+
+    // Sibling optional inputs stay consistent under blank_as_absent.
+    const siblingBlanks = await runToolContract(
+      gutenbergBrowsePopular,
+      rawArgs({ languages: '', limit: '', copyright: '' }),
+    );
+    expect(siblingBlanks.isError).toBeFalsy();
+
+    const advertised = z.toJSONSchema(gutenbergBrowsePopular.input) as {
+      properties: Record<string, unknown>;
+    };
+    expect(advertised.properties).toHaveProperty('languages');
+    expect(advertised.properties).not.toHaveProperty('language');
+  });
+
   it('returns an empty collection when service returns empty books', async () => {
     mockGutendexService.searchBooks.mockResolvedValue({
       source: 'live',
@@ -743,7 +867,7 @@ describe('gutenbergBrowsePopular — content[] reads back as structuredContent',
     );
   });
 
-  it('reads any row back through the assembled list, past nine items', () => {
+  it('reads any row back through the assembled list, past nine items', async () => {
     const person = fc.record({
       name: hostileLine,
       birth_year: fc.constantFrom(null, 1775),
@@ -754,7 +878,7 @@ describe('gutenbergBrowsePopular — content[] reads back as structuredContent',
       authors: fc.array(person, { maxLength: 2 }),
       languages: fc.array(hostileLine, { minLength: 1, maxLength: 2 }),
     });
-    fc.assert(
+    await fc.assert(
       fc.property(fc.array(generated, { minLength: 1, maxLength: 11 }), (rows) => {
         const books = rows.map((fields) => ({ ...row, ...fields }));
         expect(readBack(render(books)).text).toBe(wantList(books));
@@ -826,7 +950,7 @@ describe('gutenbergBrowsePopular — content[] reads back as structuredContent',
       mockGutendexService.searchBooks.mockResolvedValue(matches(5, 1));
       const searchableTopic = hostileText.filter((text) => !unsearchableFilter({ topic: text }));
       await fc.assert(
-        fc.asyncProperty(searchableTopic, hostileLine, async (topic, mime_type) => {
+        fc.property(searchableTopic, hostileLine, async (topic, mime_type) => {
           const result = await runToolContract(gutenbergBrowsePopular, {
             topic,
             mime_type,

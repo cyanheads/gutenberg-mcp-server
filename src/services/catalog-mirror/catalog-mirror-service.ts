@@ -114,8 +114,14 @@ function resumePosition(cursor: string | undefined, identity: string | undefined
 }
 
 /** Encode distinct literal search terms for SQLite's json_each. */
-function foldedTerms(text: string): { json: string; hasPhrase: boolean } {
-  const terms = foldCatalogTerms(text);
+function foldedTerms(
+  text: string,
+  trimSentencePunctuation = false,
+): { json: string; hasPhrase: boolean } {
+  const terms = foldCatalogTerms(
+    text,
+    trimSentencePunctuation ? { trimSentencePunctuation: true } : undefined,
+  );
   return { json: JSON.stringify(terms), hasPhrase: terms.some((term) => term.includes(' ')) };
 }
 
@@ -153,29 +159,37 @@ function sqlTermMatch(col: string, termExpr: string, mayHavePhrase: boolean): st
 }
 
 const RETRY_WORD_FILTERS = ['query', 'author', 'contributor', 'translator', 'editor'] as const;
+type RetryWordFilter = (typeof RETRY_WORD_FILTERS)[number];
 
-/** Build retry params with leading/trailing `?`, `!`, and `'` stripped when any word filter changes. */
-function buildSentencePunctuationRetry(params: SearchParams): SearchParams | undefined {
-  let changed = false;
-  const next: SearchParams = { ...params };
+/** Build retry criteria and identify which word filters qualified for sentence-punctuation retry. */
+function buildSentencePunctuationRetry(
+  params: SearchParams,
+): { effectiveParams: SearchParams; retryFields: ReadonlySet<RetryWordFilter> } | undefined {
+  const retryFields = new Set<RetryWordFilter>();
+  const effectiveParams: SearchParams = { ...params };
   for (const field of RETRY_WORD_FILTERS) {
     const value = params[field];
     if (!value) continue;
     const stripped = stripSentencePunctuationFromWords(value);
     if (stripped !== undefined && stripped !== value) {
-      next[field] = stripped;
-      changed = true;
+      effectiveParams[field] = stripped;
+      retryFields.add(field);
     }
   }
-  return changed ? next : undefined;
+  return retryFields.size > 0 ? { effectiveParams, retryFields } : undefined;
 }
 
 /** Assemble the parameterized WHERE clause and bind values for one mirror query. */
-function buildMirrorWhere(params: SearchParams): { where: string; values: SqlValue[] } {
+function buildMirrorWhere(
+  params: SearchParams,
+  retryFields?: ReadonlySet<RetryWordFilter>,
+): { where: string; values: SqlValue[] } {
   const predicates: string[] = [];
   const values: SqlValue[] = [];
+  const mirrorWordTerms = (field: RetryWordFilter, fallback: string) =>
+    foldedTerms(params.rawWordFilters?.[field] ?? fallback, retryFields?.has(field) ?? false);
   if (params.query) {
-    const { json, hasPhrase } = foldedTerms(params.query);
+    const { json, hasPhrase } = mirrorWordTerms('query', params.query);
     predicates.push(`NOT EXISTS (
       SELECT 1 FROM json_each(?) AS term
       WHERE NOT ${sqlTermMatch('title_folded', 'term.value', hasPhrase)}
@@ -191,7 +205,7 @@ function buildMirrorWhere(params: SearchParams): { where: string; values: SqlVal
     values.push(json);
   }
   if (params.author) {
-    const { json, hasPhrase } = foldedTerms(params.author);
+    const { json, hasPhrase } = mirrorWordTerms('author', params.author);
     predicates.push(`EXISTS (
       SELECT 1 FROM json_each(authors_folded) AS author
       WHERE NOT EXISTS (
@@ -206,7 +220,7 @@ function buildMirrorWhere(params: SearchParams): { where: string; values: SqlVal
     values.push(json);
   }
   if (params.contributor) {
-    const { json, hasPhrase } = foldedTerms(params.contributor);
+    const { json, hasPhrase } = mirrorWordTerms('contributor', params.contributor);
     predicates.push(`NOT EXISTS (
       SELECT 1 FROM json_each(?) AS term
       WHERE NOT EXISTS (
@@ -228,14 +242,14 @@ function buildMirrorWhere(params: SearchParams): { where: string; values: SqlVal
     values.push(phrase);
   }
   if (params.translator) {
-    const { json, hasPhrase } = foldedTerms(params.translator);
+    const { json, hasPhrase } = mirrorWordTerms('translator', params.translator);
     predicates.push(
       `NOT EXISTS (SELECT 1 FROM json_each(?) AS term WHERE NOT EXISTS (SELECT 1 FROM json_each(translators_folded) AS translator WHERE ${sqlTermMatch('translator.value', 'term.value', hasPhrase)}))`,
     );
     values.push(json);
   }
   if (params.editor) {
-    const { json, hasPhrase } = foldedTerms(params.editor);
+    const { json, hasPhrase } = mirrorWordTerms('editor', params.editor);
     predicates.push(
       `NOT EXISTS (SELECT 1 FROM json_each(?) AS term WHERE NOT EXISTS (SELECT 1 FROM json_each(editors_folded) AS editor WHERE ${sqlTermMatch('editor.value', 'term.value', hasPhrase)}))`,
     );
@@ -450,8 +464,8 @@ export class CatalogMirrorService {
           : 'download_count DESC, id ASC';
     const db = await this.mirror.raw();
     const { appliedLimit, offset } = discoveryWindow(params);
-    const run = (candidate: SearchParams) => {
-      const { where, values } = buildMirrorWhere(candidate);
+    const run = (candidate: SearchParams, retryFields?: ReadonlySet<RetryWordFilter>) => {
+      const { where, values } = buildMirrorWhere(candidate, retryFields);
       const { total } = db
         .prepare<{ total: number }>(`SELECT COUNT(*) AS total FROM books${where}`)
         .get(...values) as { total: number };
@@ -471,12 +485,12 @@ export class CatalogMirrorService {
       let chosen = first;
       let ignoredSentencePunctuation = false;
       if (first.total === 0) {
-        const retryParams = buildSentencePunctuationRetry(params);
-        if (retryParams) {
-          const retried = run(retryParams);
+        const retry = buildSentencePunctuationRetry(params);
+        if (retry) {
+          const retried = run(params, retry.retryFields);
           if (retried.total > 0) {
             chosen = retried;
-            effectiveParams = retryParams;
+            effectiveParams = retry.effectiveParams;
             ignoredSentencePunctuation = true;
           }
         }

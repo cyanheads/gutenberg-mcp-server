@@ -176,6 +176,7 @@ describe('GutendexService.getBook — catalog mirror read path', () => {
         const fromRecord = await gutendex.getBook(id, createMockContext());
         expect(http.calls.map((call) => call.request.url)).toEqual([rdfUrl(id)]);
         expect(fromRecord).toEqual(fromMirror);
+        expect(Array.isArray(fromRecord.files)).toBe(true);
       } finally {
         await cold.close();
       }

@@ -71,6 +71,13 @@ export interface Contributor extends Person {
   role: string;
 }
 
+/** One file listed in a book's RDF record (`pgterms:file`). */
+export interface BookFile {
+  mime_type: string;
+  size_bytes: number | null;
+  url: string;
+}
+
 /** Normalized book record with computed fields. */
 export interface Book {
   alternative_titles: string[] | null;
@@ -84,6 +91,8 @@ export interface Book {
   edition: string | null;
   /** Null when an older live Gutendex response omits the field; mirror and RDF always supply a list. */
   editors: Person[] | null;
+  /** All RDF files in document order; [] when inspected with none, null when unavailable. */
+  files: BookFile[] | null;
   formats: Record<string, string>;
   /** True when media_type is "Text" and a UTF-8 text/plain format is available. */
   has_plain_text: boolean;
@@ -109,6 +118,9 @@ export interface Book {
   translators: Person[];
 }
 
+/** Word-filter fields whose raw tokens feed `foldCatalogTerms()` on the local mirror. */
+export type MirrorWordFilterField = 'author' | 'contributor' | 'editor' | 'query' | 'translator';
+
 /** Parameters for a Gutendex book search. */
 export interface SearchParams {
   /** Mirror-only: each word matches one creator's name or aliases. */
@@ -133,6 +145,8 @@ export interface SearchParams {
   mime_type?: string | undefined;
   page?: number | undefined;
   query?: string | undefined;
+  /** Internal mirror-only raw word filters kept when `normalizeWords` drops separator tokens. */
+  rawWordFilters?: Partial<Record<MirrorWordFilterField, string>> | undefined;
   sort?: 'popular' | 'ascending' | 'descending' | undefined;
   topic?: string | undefined;
   /** Mirror-only: Gutendex has no translator parameter. */
@@ -213,11 +227,10 @@ const CURLY_QUOTE_MAP: Record<string, string> = {
 const ALWAYS_TRIM_CHARS = new Set([',', ';', ':', '"', '(', ')', '[', ']']);
 const SENTENCE_TRIM_CHARS = new Set(['?', '!', "'"]);
 const RETRY_TRIM_CHARS = new Set([...ALWAYS_TRIM_CHARS, ...SENTENCE_TRIM_CHARS]);
-const INITIAL_SEP_END_CHARS = new Set([',', ';', ':', ')', ']']);
 const STARTS_WITH_INITIAL_RE = /^\p{L}\./u;
 const SINGLE_LETTER_TOKEN_RE = /^\p{L}[^\p{L}\p{Nd}]*$/u;
 const ENDS_WITH_INITIAL_RE = /(?:^|[^\p{L}\p{Nd}])\p{L}\.$/u;
-const INITIAL_RUN_RE = /^(?:\p{L}\. )*\p{L}\.$/u;
+const SINGLE_INITIAL_RE = /^\p{L}\.$/u;
 
 function foldCurlyQuotes(value: string): string {
   return CURLY_QUOTES_RE.test(value)
@@ -257,36 +270,59 @@ function splitInitialWord(collapsed: string): string[] {
   return out;
 }
 
+/** Whether a punctuation-trimmed token carries searchable text rather than a dropped separator. */
+function isSearchableWord(trimmed: string): boolean {
+  return trimmed !== '' && trimmed !== '&' && foldCatalogText(trimmed).trim() !== '';
+}
+
 /**
  * Split a catalog word filter into distinct folded terms for mirror matching:
- * - Always ignores `, ; : " ( ) [ ]` at either end of a word after folding curly quotes,
- *   and drops words made only of those characters or `&` when another searchable word remains.
- * - Keeps a run of initials (unspaced or spaced) as one phrase term (`s. o. s.`, `d. d.`,
- *   `h. g.`), splitting only between an initial run and an attached multi-letter word
+ * - Always ignores `, ; : " ( ) [ ]` at either end of a word after folding curly quotes
+ *   (plus `?`, `!`, `'` when `trimSentencePunctuation` is true on an empty-search retry),
+ *   and drops words made only of those characters, `&`, or fold-empty tokens when another
+ *   searchable word remains.
+ * - Keeps a run of initials (unspaced or spaced single initials) as one phrase term
+ *   (`s. o. s.`, `d. d.`, `h. g.`), breaking cross-word merging at dropped tokens, trimmed
+ *   outer punctuation, and multi-initial words (`U.S.A. G. L.` → `["u. s. a.", "g. l."]`),
+ *   and splitting only between an initial run and an attached multi-letter word
  *   (`H.G.Wells` → `["h. g.", "wells"]`).
  * - Keeps dash-joined words together as one phrase term (`d-day` → `["d day"]`).
  */
-export function foldCatalogTerms(text: string): string[] {
-  const rawWords = text.split(/\s+/u).filter(Boolean);
+export function foldCatalogTerms(
+  text: string,
+  options?: { trimSentencePunctuation?: boolean },
+): string[] {
+  const rawWords = text.replaceAll('\0', '').split(/\s+/u).filter(Boolean);
   if (rawWords.length === 0) return [];
 
-  const trimmedEntries: { word: string; endsInitialRun: boolean }[] = [];
+  const trimChars = options?.trimSentencePunctuation ? RETRY_TRIM_CHARS : ALWAYS_TRIM_CHARS;
+  const trimmedEntries: { word: string; startsNewRun: boolean; endsInitialRun: boolean }[] = [];
   for (const raw of rawWords) {
     const quoted = foldCurlyQuotes(raw);
-    const trimmed = trimOuterChars(quoted, ALWAYS_TRIM_CHARS);
-    if (!trimmed || trimmed === '&') continue;
-    if (foldCatalogText(trimmed).trim() === '') continue;
-    const lastChar = quoted.charAt(quoted.length - 1);
-    trimmedEntries.push({ word: trimmed, endsInitialRun: INITIAL_SEP_END_CHARS.has(lastChar) });
+    const trimmed = trimOuterChars(quoted, trimChars);
+    if (!isSearchableWord(trimmed)) {
+      const prevEntry = trimmedEntries.at(-1);
+      if (prevEntry) prevEntry.endsInitialRun = true;
+      continue;
+    }
+    trimmedEntries.push({
+      word: trimmed,
+      startsNewRun: trimChars.has(quoted.charAt(0)),
+      endsInitialRun: trimChars.has(quoted.charAt(quoted.length - 1)),
+    });
   }
 
   const entries =
     trimmedEntries.length > 0
       ? trimmedEntries
-      : rawWords.map((raw) => ({ word: foldCurlyQuotes(raw), endsInitialRun: false }));
+      : rawWords.map((raw) => ({
+          word: foldCurlyQuotes(raw),
+          startsNewRun: false,
+          endsInitialRun: false,
+        }));
 
   const sequence: { term: string; mergeable: boolean }[] = [];
-  for (const { word, endsInitialRun } of entries) {
+  for (const { word, startsNewRun, endsInitialRun } of entries) {
     const { base, ascii } = foldCatalogBase(word);
     let pieces: string[];
     if (!base.includes('.')) {
@@ -303,15 +339,15 @@ export function foldCatalogTerms(text: string): string[] {
     for (let i = 0; i < pieces.length; i++) {
       const piece = pieces[i] ?? '';
       if (!piece) continue;
-      const isInitialRun = INITIAL_RUN_RE.test(piece);
+      const isSingleInitial = SINGLE_INITIAL_RE.test(piece);
       const prev = sequence.at(-1);
-      if (isInitialRun && prev?.mergeable && i === 0) {
+      if (isSingleInitial && prev?.mergeable && !startsNewRun && i === 0) {
         prev.term = `${prev.term} ${piece}`;
         prev.mergeable = !endsInitialRun && pieces.length === 1;
       } else {
         sequence.push({
           term: piece,
-          mergeable: isInitialRun && !endsInitialRun && i === pieces.length - 1,
+          mergeable: isSingleInitial && !endsInitialRun && i === pieces.length - 1,
         });
       }
     }
@@ -322,11 +358,43 @@ export function foldCatalogTerms(text: string): string[] {
   return [...terms];
 }
 
+/** Drop only `?`, `!`, and `'` within an outer punctuation slice while preserving original delimiter chars. */
+function filterOuterSentenceChars(raw: string, quoted: string, start: number, end: number): string {
+  let hasSentence = false;
+  for (let i = start; i < end; i++) {
+    if (SENTENCE_TRIM_CHARS.has(quoted.charAt(i))) {
+      hasSentence = true;
+      break;
+    }
+  }
+  if (!hasSentence) return raw.slice(start, end);
+  const kept: string[] = [];
+  for (let i = start; i < end; i++) {
+    if (!SENTENCE_TRIM_CHARS.has(quoted.charAt(i))) kept.push(raw.charAt(i));
+  }
+  return kept.join('');
+}
+
+/** Peel `?`, `!`, and `'` (including curly `‘ ’`) from both ends while keeping outer `ALWAYS_TRIM_CHARS` balanced. */
+function stripOuterSentencePunctuation(raw: string, quoted: string): string {
+  let leftEnd = 0;
+  while (leftEnd < quoted.length && RETRY_TRIM_CHARS.has(quoted.charAt(leftEnd))) leftEnd += 1;
+  if (leftEnd === quoted.length) return '';
+  let rightStart = quoted.length;
+  while (rightStart > leftEnd && RETRY_TRIM_CHARS.has(quoted.charAt(rightStart - 1))) {
+    rightStart -= 1;
+  }
+  if (leftEnd === 0 && rightStart === quoted.length) return raw;
+  const left = filterOuterSentenceChars(raw, quoted, 0, leftEnd);
+  const right = filterOuterSentenceChars(raw, quoted, rightStart, quoted.length);
+  return left + raw.slice(leftEnd, rightStart) + right;
+}
+
 /**
- * Strip `?`, `!`, and `'` (including curly `‘ ’`) from both ends of each word (peeling
- * any outer always-ignored punctuation wrapped around them). Returns the rewritten
- * filter string when at least one word actually lost `?`, `!`, or `'` AND at least one
- * searchable word remains; otherwise returns `undefined`.
+ * Strip `?`, `!`, and `'` (including curly `‘ ’`) from both ends of each word while
+ * keeping outer always-ignored delimiters (`, ; : " ( ) [ ]`) balanced for criteria echo.
+ * Returns the rewritten filter string when at least one word actually lost `?`, `!`, or `'`
+ * AND at least one searchable word remains; otherwise returns `undefined`.
  */
 export function stripSentencePunctuationFromWords(text: string): string | undefined {
   const words = text.split(/\s+/u).filter(Boolean);
@@ -338,18 +406,17 @@ export function stripSentencePunctuationFromWords(text: string): string | undefi
     const retryTrimmed = trimOuterChars(quoted, RETRY_TRIM_CHARS);
     if (retryTrimmed !== alwaysTrimmed) {
       changed = true;
-      if (retryTrimmed && retryTrimmed !== '&' && foldCatalogText(retryTrimmed).trim() !== '') {
-        kept.push(retryTrimmed);
+      if (isSearchableWord(retryTrimmed)) {
+        kept.push(stripOuterSentencePunctuation(raw, quoted));
       }
     } else {
       kept.push(raw);
     }
   }
   if (!changed) return undefined;
-  const searchable = kept.some((word) => {
-    const trimmed = trimOuterChars(foldCurlyQuotes(word), ALWAYS_TRIM_CHARS);
-    return trimmed !== '' && trimmed !== '&' && foldCatalogText(trimmed).trim() !== '';
-  });
+  const searchable = kept.some((word) =>
+    isSearchableWord(trimOuterChars(foldCurlyQuotes(word), ALWAYS_TRIM_CHARS)),
+  );
   return searchable ? kept.join(' ') : undefined;
 }
 
@@ -441,17 +508,61 @@ function normalizeMimePrefix(value: string | undefined): string | undefined {
     : trimmed.slice(0, separator).toLowerCase() + trimmed.slice(separator);
 }
 
+const MIRROR_WORD_FILTER_FIELDS: readonly MirrorWordFilterField[] = [
+  'author',
+  'contributor',
+  'editor',
+  'query',
+  'translator',
+];
+
+/**
+ * Retain raw word-filter strings only when `normalizeWords` dropped an empty-folding
+ * separator token (such as `-`, `—`, or a lone combining mark), so `foldCatalogTerms()`
+ * on the local mirror still sees the boundary while `effectiveCriteria` and live fallback
+ * keep the normalized words.
+ */
+function preserveRawWordFilters(
+  params: SearchParams,
+  normalized: Pick<SearchParams, MirrorWordFilterField>,
+): Partial<Record<MirrorWordFilterField, string>> | undefined {
+  let rawWordFilters: Partial<Record<MirrorWordFilterField, string>> | undefined;
+  for (const field of MIRROR_WORD_FILTER_FIELDS) {
+    const norm = normalized[field];
+    if (!norm) continue;
+    const raw = params[field];
+    const collapsedRaw = raw?.replaceAll('\0', '').trim().split(/\s+/u).filter(Boolean).join(' ');
+    let retained: string | undefined;
+    if (collapsedRaw && collapsedRaw !== norm) {
+      retained = collapsedRaw;
+    } else {
+      const inherited = params.rawWordFilters?.[field];
+      if (inherited && normalizeWords(inherited) === norm) retained = inherited;
+    }
+    if (retained) {
+      rawWordFilters ??= {};
+      rawWordFilters[field] = retained;
+    }
+  }
+  return rawWordFilters;
+}
+
 /** Normalize form blanks and query whitespace before either catalog source sees them. */
 export function normalizeSearchParams(params: SearchParams): SearchParams {
   const topic = params.topic?.trim();
-  return {
-    ...params,
+  const normalizedWords: Pick<SearchParams, MirrorWordFilterField> = {
     author: normalizeWords(params.author),
     contributor: normalizeWords(params.contributor),
-    contents: normalizeWords(params.contents),
     editor: normalizeWords(params.editor),
     query: normalizeWords(params.query),
     translator: normalizeWords(params.translator),
+  };
+  const rawWordFilters = preserveRawWordFilters(params, normalizedWords);
+  return {
+    ...params,
+    ...normalizedWords,
+    contents: normalizeWords(params.contents),
+    rawWordFilters,
     topic: topic && foldCatalogText(topic).trim() ? topic : undefined,
     languages: params.languages?.length ? params.languages.map(lowercaseCode) : undefined,
     lcc: normalizeSelection(params.lcc),
