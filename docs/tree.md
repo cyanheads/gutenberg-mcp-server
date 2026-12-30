@@ -1,6 +1,6 @@
 # gutenberg-mcp-server - Directory Structure
 
-Generated on: 2026-12-25 17:18:03
+Generated on: 2026-12-30 07:26:36
 
 ```text
 gutenberg-mcp-server/
@@ -136,7 +136,6 @@ gutenberg-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -195,8 +194,13 @@ gutenberg-mcp-server/
 │   │       │   ├── pg1073.rdf
 │   │       │   ├── pg1209.rdf
 │   │       │   ├── pg1399.rdf
+│   │       │   ├── pg19466.rdf
+│   │       │   ├── pg1999.rdf
+│   │       │   ├── pg2002.rdf
+│   │       │   ├── pg225.rdf
 │   │       │   ├── pg22541.rdf
 │   │       │   ├── pg45304.rdf
+│   │       │   ├── pg69279.rdf
 │   │       │   ├── pg79964.rdf
 │   │       │   └── pg84.rdf
 │   │       ├── catalog-sample-updated.tar.bz2

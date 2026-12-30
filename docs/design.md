@@ -7,7 +7,7 @@
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
 | `gutenberg_search_books` | Search the Project Gutenberg catalog by title, people, contents, classification, or a combination of discovery filters | `query`, `topic`, `author`, `translator`, `editor`, `contributor`, `contents`, `lcc`, `media_type`, `languages`, `author_year_start`, `author_year_end`, `sort`, `ids`, `page`, `limit`, `mime_type`, `copyright` | `readOnlyHint: true` |
-| `gutenberg_get_book` | Fetch full metadata for a single book by Gutenberg ID | `id` | `readOnlyHint: true`, `idempotentHint: true` |
+| `gutenberg_get_book` | Fetch full metadata for a single book by Gutenberg ID, including paginated RDF files | `id`, `files_offset` | `readOnlyHint: true`, `idempotentHint: true` |
 | `gutenberg_get_text` | Retrieve the plain-text content of a book, stripped of the license boilerplate, with offset/limit chunking, or a `find` jump to a passage | `id`, `offset`, `limit`, `find`, `all_matches`, `whole_words` | `readOnlyHint: true`, `idempotentHint: true` |
 | `gutenberg_browse_popular` | Return the most-downloaded books, optionally filtered by language, topic, format, or copyright status | `languages`, `topic`, `mime_type`, `copyright`, `lcc`, `media_type`, `limit` | `readOnlyHint: true` |
 
@@ -98,9 +98,9 @@ Each step is independently testable. The text service can be unit-tested with a 
 
 **Source:** the ready local RDF mirror; cold/unreadable mirrors fall back to `GET https://gutendex.com/books/?search=...&topic=...&languages=...&sort=...&page=...&mime_type=...&copyright=...`. Parameterized SQLite predicates apply before both totals and page selection, with ID tie-breaks for popular ordering. Empty results remain local answers. A search with `ids` keeps this mirror-or-Gutendex path, with no per-ID RDF fan-out.
 
-Each mirror query word can occur in a primary title, alternative title, or creator name. The `author` filter instead requires all words to match a single creator’s name or aliases. The mirror's catalog fold (`foldCatalogText`) ignores case (with Greek final sigma folded) and accents (NFKD, combining-mark removal, then æ→ae, œ→oe, ø→o, ß→ss, ł→l, ð→d, þ→th), folds typographic quotes (`‘ ’` → `'`, `“ ”` → `"`), replaces Unicode dashes `[\p{Pd}\u2212]` with `' '`, spaces unspaced single-letter initials followed by a letter (`H.G.Wells`, `J.R.R.`, `É.Z.`, `А.С.`), and collapses whitespace, in time linear in the text's length. All seven folded mirror filters (`query`, `author`, `contributor`, `editor`, `contents`, `translator`, and `topic` on search and browse) use this fold: `foldCatalogTerms` (used by word filters `query`, `author`, `contributor`, `translator`, `editor`) strips `, ; : " ( ) [ ]` from both ends of each word after folding curly quotes (dropping standalone `, ; : " ( ) [ ]` or `&` words when another searchable word remains, leaving lone punctuation searches intact), keeps runs of single-letter initials (unspaced or spaced) together as one phrase term (`S.O.S.` → `"s. o. s."`, `H.G.Wells` → `["h. g.", "wells"]`), and keeps dash-joined words together as one phrase term (`D-Day` → `"d day"`, `x-ray` → `"x ray"`). Any phrase term (containing a space and starting with a word character, across word filters, `topic`, and `contents`) starts at a word boundary across all occurrences in the string, while single-word terms keep literal substring matching. When a mirror search with leading/trailing `?`, `!`, or `'` on any word filter matches nothing (`total === 0`), it retries once with those also removed from word ends (when at least one word filter changes without emptying), adopting the retry when `total > 0`, echoing the words that ran in `effectiveCriteria`, and disclosing the ignored punctuation in `notice`. Words that fold empty are removed. Blank filters are unset. A text filter that is not blank but folds to nothing (only accents, marks, or dashes) fails with `unsearchable_filter` before either catalog is read, because unsetting it would return the whole catalog as if it matched. Only `ids: []`, which selects nothing anyway, is exempt. Passage `find` retains its separate accent-sensitive fold. Live matching is upstream-defined and rejects more than four words with `query_requires_mirror` before any request.
+Each mirror query word can occur in a primary title, alternative title, or creator name. The `author` filter instead requires all words to match a single creator’s name or aliases. The mirror's catalog fold (`foldCatalogText`) ignores case (with Greek final sigma folded) and accents (NFKD, combining-mark removal, then æ→ae, œ→oe, ø→o, ß→ss, ł→l, ð→d, þ→th), folds typographic quotes (`‘ ’` → `'`, `“ ”` → `"`), replaces Unicode dashes `[\p{Pd}\u2212]` with `' '`, spaces unspaced single-letter initials followed by a letter (`H.G.Wells`, `J.R.R.`, `É.Z.`, `А.С.`), and collapses whitespace, in time linear in the text's length. All seven folded mirror filters (`query`, `author`, `contributor`, `editor`, `contents`, `translator`, and `topic` on search and browse) use this fold: `foldCatalogTerms` (used by word filters `query`, `author`, `contributor`, `translator`, `editor`) strips `, ; : " ( ) [ ]` from both ends of each word after folding curly quotes (dropping standalone `, ; : " ( ) [ ]` or `&` words when another searchable word remains, leaving lone punctuation searches intact), keeps runs of spaced single-letter initials together as one phrase term (`S. O. S.` → `"s. o. s."`, `C. R. M. F.` → `"c. r. m. f."`) while breaking cross-word merging at dropped tokens, trimmed outer punctuation, and multi-initial words (`U.S.A. G. L.` → `["u. s. a.", "g. l."]`, `H.G.Wells` → `["h. g.", "wells"]`), and keeps dash-joined words together as one phrase term (`D-Day` → `"d day"`, `x-ray` → `"x ray"`). Any phrase term (containing a space and starting with a word character, across word filters, `topic`, and `contents`) starts at a word boundary across all occurrences in the string, while single-word terms keep literal substring matching. When a mirror search with leading/trailing `?`, `!`, or `'` on any word filter matches nothing (`total === 0`), it retries once by trimming those characters directly inside `foldCatalogTerms` (preserving dropped-token and outer-delimiter boundaries across both pass 1 and retry, including bare dash/accent separators kept alongside normalized `SearchParams`), adopting the retry when `total > 0`, echoing the rewritten words with balanced outer delimiters in `effectiveCriteria`, and disclosing the ignored punctuation in `notice`. Words that fold empty are removed. Blank filters are unset (including `sort: ""` via framework `blank_as_absent`, while whitespace-only `sort` stays rejected). A text filter that is not blank but folds to nothing (only accents, marks, or dashes) fails with `unsearchable_filter` before either catalog is read, because unsetting it would return the whole catalog as if it matched. Only `ids: []`, which selects nothing anyway, is exempt. Passage `find` retains its separate accent-sensitive fold. Live matching is upstream-defined and rejects more than four words with `query_requires_mirror` before any request.
 
-Schema v6 adds nullable catalog metadata. A migrated row keeps its data and checkpoint. A refresh reprocesses the archive while any row still lacks v6 metadata (`author_aliases IS NULL`) or v9 detail metadata (`series IS NULL`), even at an unchanged checkpoint. Mirror discovery discloses partial coverage for queries, author aliases, contributors, contents, and LCC while pre-v6 rows (`author_aliases IS NULL`) remain. Canonical author names, stored editors, and stored media types are immediately searchable. Schema v7 indexes only rows with SQL NULL `author_aliases`. Discovery checks that index in the same SQLite transaction as the result page. A stored empty list means the record was inspected. Schema v8 re-folds all nine `*_folded` columns in place from persisted raw columns in 500-row batches with the FTS `books_au` trigger suspended and restored, preserving `NULL` columns without harvesting. Schema v9 adds `editors_folded` (backfilled in 500-row batches from `editors` with `books_au` suspended and restored, preserving `NULL` on rows without editors), plus nullable `edition` (`pgterms:marc250`) and `series` (`pgterms:marc440`) columns and a partial index `books_uninspected_series` on `series IS NULL`.
+Schema v6 adds nullable catalog metadata. A migrated row keeps its data and checkpoint. A refresh reprocesses the archive while any row still lacks v6 metadata (`author_aliases IS NULL`), v9 detail metadata (`series IS NULL`), or v10 file metadata (`files IS NULL`), even at an unchanged checkpoint. Mirror discovery discloses partial coverage for queries, author aliases, contributors, contents, and LCC while pre-v6 rows (`author_aliases IS NULL`) remain. Canonical author names, stored editors, and stored media types are immediately searchable. Schema v7 indexes only rows with SQL NULL `author_aliases`. Discovery checks that index in the same SQLite transaction as the result page. A stored empty list means the record was inspected. Schema v8 re-folds all nine `*_folded` columns in place from persisted raw columns in 500-row batches with the FTS `books_au` trigger suspended and restored, preserving `NULL` columns without harvesting. Schema v9 adds `editors_folded` (backfilled in 500-row batches from `editors` with `books_au` suspended and restored, preserving `NULL` on rows without editors), plus nullable `edition` (`pgterms:marc250`) and `series` (`pgterms:marc440`) columns and a partial index `books_uninspected_series` on `series IS NULL`. Schema v10 adds nullable `files` (`TEXT`, full RDF `pgterms:file` list as JSON) and a partial index `books_uninspected_files` on `files IS NULL`, checked in `hasUninspectedBookDetails` without affecting `hasUninspectedRdf` or discovery `partialCoverage`.
 
 Harvesting downloads the compressed RDF archive beside the SQLite database before opening it for parsing. This releases the network connection before XML processing and page commits. A partial download resumes from its saved byte count when the content mirror confirms the representation with a strong ETag. The entry cursor tracks progress through that representation separately from the byte range.
 
@@ -114,17 +114,19 @@ Schema v5 normalizes stored MARC subtitle/contributor/volume markers, preserving
 
 All three catalog tools expose `catalogSource` and `catalogAsOf` in structured results and the text trailer. `mirror` identifies a local catalog read and carries the last recorded bulk-archive checkpoint, or null if unavailable. `live` identifies Gutendex discovery and `rdf` a per-book RDF lookup, both with a null date. Only `ids: []` omits provenance. The archive checkpoint can lag individual rows during a refresh. Empty advice names only normalized supplied filters, with MIME-prefix examples when relevant. A mirror-only language-presence lookup on empty three-letter-code results suppresses the English-code hint for known codes; a failed optional lookup preserves the answer and omits the unverified hint, without a live request. Live fallback retains the exact-code caveat. An empty live ASCII query adds an accent hint. Search reports IDs that matched nothing under these filters only on page 1 without more pages. Browse at the cap points to continuation; below the cap it may also suggest raising the limit.
 
-Both discovery tools accept `mime_type` (literal format-key prefix; lowercase type/subtype before the first semicolon, leaving parameter suffix case intact) and `copyright` (`"true"`, `"false"`, `"null"`, OR). False is the source's public-domain-in-the-USA classification; null remains unknown. Blank optional strings and empty language/copyright lists are unset. An explicit `ids: []` selects nothing without catalog I/O. Language items retain their advertised length of 2–3 characters; overlong values explain that codes such as "en" or "fr" must be separate items. Both tools declare typed `effectiveCriteria` and `notice` enrichment for full text and structured output; empty first-page matches are successful empty collections, while exhausted pages retain `page_out_of_range`.
+Both discovery tools declare `inputAliases: { language: 'languages' }`, accept `mime_type` (literal format-key prefix; lowercase type/subtype before the first semicolon, leaving parameter suffix case intact) and `copyright` (`"true"`, `"false"`, `"null"`, OR). False is the source's public-domain-in-the-USA classification; null remains unknown. Blank optional strings and empty language/copyright lists are unset. An explicit `ids: []` selects nothing without catalog I/O. Language items retain their advertised length of 2–3 characters; overlong values explain that codes such as "en" or "fr" must be separate items. Both tools declare typed `effectiveCriteria` and `notice` enrichment for full text and structured output; empty first-page matches are successful empty collections, while exhausted pages retain `page_out_of_range`.
 
 ```ts
 tool('gutenberg_search_books', {
   description: 'Search the Project Gutenberg catalog of 78,000+ public-domain books by title, author and contributor credits, table of contents, classification, media type, or other catalog criteria. Popularity uses downloads in the last 30 days at the source snapshot. Use is_readable to select an edition for gutenberg_get_text.',
   annotations: { readOnlyHint: true, openWorldHint: true },
+  inputAliases: { language: 'languages' },
 
   input: z.object({
     mime_type: z.string().optional().describe('Literal format MIME prefix; blank means unset.'),
     copyright: z.array(z.enum(['true', 'false', 'null'])).optional().describe('Any selected copyright status: false means public domain in the USA, null means unknown; empty means all.'),
     author: z.string().optional(),
+    editor: z.string().optional(),
     contributor: z.string().optional(),
     contents: z.string().optional(),
     lcc: z.array(z.string()).optional(),
@@ -134,7 +136,7 @@ tool('gutenberg_search_books', {
     topic: z.string().optional()
       .describe('Phrase to match against subjects and bookshelves, ignoring case and, on the local mirror, accents, curly quotes, initial spacing, and dashes. Example: "detective" matches the "Detective Fiction" bookshelf and "Detective and mystery stories" subject. Separate from query — topic searches categorization metadata, not title/author.'),
     translator: z.string().optional()
-      .describe('Every nonblank whitespace-separated word must match a translator name as a literal substring, ignoring case, accents, curly quotes, initial spacing, and dashes; words can land on different translators of one book. Requires the local mirror. Example: "maude" finds the Aylmer and Louise Maude translations. Result rows omit translators; gutenberg_get_book reports them.'),
+      .describe('Every nonblank whitespace-separated word must match a translator name as a literal substring, ignoring case, accents, curly quotes, initial spacing, and dashes; words can land on different translators of one book. Requires the local mirror. Example: "maude" finds the Aylmer and Louise Maude translations.'),
     languages: z.array(z.string().min(2).max(3, 'Use a catalog language code such as "en" or "fr". Pass several codes as separate items.')).optional()
       .describe('Filter to books in any of these catalog language codes, exactly as results report them ("en", not "eng"). Example: ["en"] for English, ["fr", "de"] for French or German, ["enm"] for Middle English. The catalog spans 60+ languages; English is by far the largest set.'),
     author_year_start: z.number().int().optional()
@@ -158,7 +160,17 @@ tool('gutenberg_search_books', {
         name: z.string().describe('Author name in "Last, First" format.'),
         birth_year: z.number().nullable().describe('Author birth year, or null if unknown.'),
         death_year: z.number().nullable().describe('Author death year, or null if unknown or still living.'),
-      })).describe('Author(s) of the work. Translators and editors are excluded from this field — see gutenberg_get_book for full contributor lists.'),
+      })).describe('Author(s) of the work.'),
+      translators: z.array(z.object({
+        name: z.string(),
+        birth_year: z.number().nullable(),
+        death_year: z.number().nullable(),
+      })).describe('Translators of this edition.'),
+      editors: z.array(z.object({
+        name: z.string(),
+        birth_year: z.number().nullable(),
+        death_year: z.number().nullable(),
+      })).nullable().describe('Editors of this edition, or null when an older live Gutendex omits them.'),
       languages: z.array(z.string()).describe('Catalog language codes for this edition.'),
       lcc: z.array(z.string()).nullable(),
       media_type: z.string(),
@@ -239,16 +251,19 @@ tool('gutenberg_search_books', {
 
 **Purpose:** Fetch the complete metadata record for a single book by its Gutenberg ID, including the full formats map needed before fetching text.
 
-**Source:** the ready local RDF mirror; on a miss, `GET <GUTENBERG_TEXT_BASE_URL>/cache/epub/{id}/pg{id}.rdf`, the book's own record on the content mirror, parsed with the same `parseBookRdf` the mirror harvest uses. The RDF is authoritative for existence: a 404 is `not_found` with no Gutendex request. A 200 that does not parse to a whole book, including a record cut short before its closing `</rdf:RDF>`, is `catalog_unavailable`. The parsed record is cached for one hour at `gutenberg/book/v3/{id}`. `edition` (`pgterms:marc250`, string or null) and `series` (`pgterms:marc440`, string[] in document order, `[]` when inspected empty, `null` on pre-v9 mirror rows) are cleaned like `source_imprint`.
+**Source:** the ready local RDF mirror; on a miss, `GET <GUTENBERG_TEXT_BASE_URL>/cache/epub/{id}/pg{id}.rdf`, the book's own record on the content mirror, parsed with the same `parseBookRdf` the mirror harvest uses. The RDF is authoritative for existence: a 404 is `not_found` with no Gutendex request. A 200 that does not parse to a whole book, including a record cut short before its closing `</rdf:RDF>`, is `catalog_unavailable`. The parsed record is cached for one hour at `gutenberg/book/v4/{id}`. `edition` (`pgterms:marc250`, string or null) and `series` (`pgterms:marc440`, string[] in document order, `[]` when inspected empty, `null` on pre-v9 mirror rows) are cleaned like `source_imprint`. `files` lists every `pgterms:file` with `rdf:about` and `dcterms:format` in document order (`application/zip` wins over paired inner or `application/octet-stream` types; else first non-`application/octet-stream`, else first; first `dcterms:extent` parsed as a non-negative safe integer or `null`), capped at `FILES_PAGE_SIZE = 100` entries per call from `files_offset` with `files_total` and `files_next_offset` (`[]` when inspected empty or past-end, `null` on pre-v10 mirror rows), while `formats` stays unchanged.
 
 ```ts
 tool('gutenberg_get_book', {
-  description: 'Fetch full metadata by Gutenberg ID, including contributors, subjects, formats, source bibliographic notes, and is_readable for selecting UTF-8 plain-text or HTML editions.',
+  description: 'Fetch Project Gutenberg metadata by book ID: titles, author names and aliases, translators, editors, contributor credits, edition and series statements, source notes, release date, imprint, reading ease, table of contents, subjects, classification, available formats, and paginated RDF file listings (use files_offset to page past 100 files, such as multi-track audiobooks). Use is_readable before gutenberg_get_text.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  inputAliases: { book_id: 'id' },
 
   input: z.object({
     id: z.number().int().positive()
       .describe('Project Gutenberg book ID. Visible in Gutenberg URLs (e.g., gutenberg.org/ebooks/1342) and returned by gutenberg_search_books and gutenberg_browse_popular. Example: 1342 for Pride and Prejudice, 2600 for War and Peace.'),
+    files_offset: z.number().int().min(0).default(0)
+      .describe('Zero-based offset into the RDF files list (up to 100 files per call). Pass files_next_offset from the previous response to page through remaining files.'),
   }),
 
   output: z.object({
@@ -282,6 +297,8 @@ tool('gutenberg_get_book', {
     contents: z.string().nullable(),
     lcc: z.array(z.string()).nullable(),
     release_date: z.string().nullable(),
+    edition: z.string().nullable(),
+    series: z.array(z.string()).nullable(),
     reading_ease: z.string().nullable(),
     source_imprint: z.string().nullable(),
     source_notes: z.array(z.string()).nullable().describe('Direct RDF bibliographic notes, in order. [] means inspected empty; null means unavailable.'),
@@ -289,6 +306,14 @@ tool('gutenberg_get_book', {
     summary: z.string().nullable().describe('First entry of summaries, not necessarily primary, or null when the source has none.'),
     summaries: z.array(z.string()).describe('Every source-provided summary, sorted. Empty when there are none.'),
     formats: z.record(z.string(), z.string()).describe('Map of MIME type to download URL. Key types: "text/plain; charset=utf-8" (preferred for gutenberg_get_text), "text/html", "application/epub+zip", "image/jpeg" (cover). Not every format is present for every book.'),
+    files: z.array(z.object({
+      url: z.string(),
+      mime_type: z.string(),
+      size_bytes: z.number().int().nonnegative().nullable(),
+    })).nullable().describe('Paginated RDF files in document order (up to 100 per call). [] means inspected empty or offset past end; null means unavailable.'),
+    files_total: z.number().int().nonnegative().nullable(),
+    files_offset: z.number().int().nonnegative(),
+    files_next_offset: z.number().int().nonnegative().nullable(),
     has_plain_text: z.boolean().describe('True for Text records with UTF-8 plain text; HTML-only editions may have is_readable=true.'),
   }),
 
@@ -318,7 +343,7 @@ tool('gutenberg_get_book', {
 })
 ```
 
-**`format()` rendering:** title, alternative titles, author aliases and links, role-tagged contributors (with years), release date, imprint, reading ease, table of contents, LCC codes, subjects, bookshelves, languages, copyright, downloads in the last 30 days at the source snapshot, summaries, source notes, readability flags, and all formats. Empty collections read `None`; unavailable nullable fields read `Not available`. Catalog text is Markdown-escaped. Source notes sit in a fenced `text` block instead, because most hold a URL an agent may copy and escaping would put a backslash inside it. Each format renders as a Markdown link (`[mime](url)`); a record with no formats reads `**Formats:** None`.
+**`format()` rendering:** title, alternative titles, author aliases and links, role-tagged contributors (with years), release date, edition, series, imprint, reading ease, table of contents, LCC codes, subjects, bookshelves, languages, copyright, downloads in the last 30 days at the source snapshot, summaries, source notes, readability flags, all formats, and the paginated RDF `Files` slice (links with byte sizes or `Size: Not available`, showing/total/offset header, continuation line naming `files_next_offset` when more follow, `None` when empty or past-end, and `Not available` when `files` is `null`). Empty collections read `None`; unavailable nullable fields read `Not available`. Catalog text is Markdown-escaped. Source notes sit in a fenced `text` block instead, because most hold a URL an agent may copy and escaping would put a backslash inside it. Each format renders as a Markdown link (`[mime](url)`); a record with no formats reads `**Formats:** None`.
 
 ---
 
@@ -482,6 +507,7 @@ tool('gutenberg_get_text', {
 tool('gutenberg_browse_popular', {
   description: 'Browse up to 32 Gutenberg books ordered by downloads in the last 30 days at the source snapshot, with the shared discovery filters. Returns IDs, titles, authors, languages, LCC codes, media types, counts, and readability flags.',
   annotations: { readOnlyHint: true, openWorldHint: true },
+  inputAliases: { language: 'languages' },
 
   input: z.object({
     mime_type: z.string().optional().describe('Literal format MIME prefix; blank means unset.'),
@@ -505,6 +531,16 @@ tool('gutenberg_browse_popular', {
         birth_year: z.number().nullable(),
         death_year: z.number().nullable(),
       })).describe('Author(s).'),
+      translators: z.array(z.object({
+        name: z.string(),
+        birth_year: z.number().nullable(),
+        death_year: z.number().nullable(),
+      })).describe('Translators of this edition.'),
+      editors: z.array(z.object({
+        name: z.string(),
+        birth_year: z.number().nullable(),
+        death_year: z.number().nullable(),
+      })).nullable().describe('Editors of this edition, or null when an older live Gutendex omits them.'),
       lcc: z.array(z.string()).nullable(),
       media_type: z.string(),
       languages: z.array(z.string()).describe('Language codes.'),
@@ -708,6 +744,8 @@ gutenberg_get_text(id=84, offset=20000, limit=20000)
 | **Per-user default mirror path and a compiled `mirror` subcommand** | A launch-directory-relative `./.mirror` is found only when the server starts from the checkout that built it, so a plugin or bundle install, launched from any directory, never read the mirror an `npx` run built. The default is `$XDG_DATA_HOME/gutenberg-mcp-server/gutenberg-catalog.sqlite`, the same file from every launch directory; the Docker image pins `GUTENBERG_MIRROR_PATH` to its `.mirror` volume. Node cannot run the shipped `.ts` scripts from `node_modules`, so the lifecycle commands compile into `dist/` as `gutenberg-mcp-server mirror` with an `init`, `refresh`, or `verify` action, dispatched from the entry before the server starts, and run under Node or Bun. An existing `./.mirror` database is read only when `GUTENBERG_MIRROR_PATH` points at it. |
 | **Single-book lookups read the per-book RDF, and its 404 is authoritative** | Gutendex's per-book detail endpoint lags the catalog and fails independently of the content mirror: for books posted since the last harvest, and for IDs that do not exist, it stalls until the catalog budget runs out. The per-book RDF is Project Gutenberg's own record on the host the text comes from, so a 200 is the record and a 404 is `not_found`, with no Gutendex request. The cost: when the content mirror is down, a `gutenberg_get_book` the local mirror cannot answer fails, where Gutendex might have answered; `gutenberg_get_text` could not read that book then either, since the same host serves the text. |
 | **Large texts read as parallel byte ranges after an ordinary first GET** | gutenberg.pglaf.org caps each connection at about 0.3–0.4 MB/s, so one connection carries only 15–20 MB inside the 50-second allowance, while four parallel ranges each keep nearly the single-connection rate. The first GET stays so HTML keeps its compressed transfer and a small book costs no extra request; only an uncompressed body over 8 MiB with `Accept-Ranges: bytes` and a strong ETag is cancelled and re-read as four ranges. The ranges decode once after assembly, so a UTF-8 character split at a boundary survives, and a range that does not continue the first response exactly fails the read rather than assemble mixed bytes. All ranges and retries share the one allowance and the caller's cancel. |
+| **Paginated `files` alongside unchanged `formats` on `gutenberg_get_book`** | `formats` keeps one URL per MIME type for Gutendex parity, which hides extra audiobook tracks, alternate editions, and archives. Turning `formats` values into arrays would break existing callers, while uncapped `files` would emit ~108 KB JSON + ~91 KB Markdown on large Sound (`26471`, 989 files) or page-image (`22542`, 829 files) records. A fixed 100-entry `files` slice paged by `files_offset` bounds payloads to ~15 KB per surface with zero extra upstream requests (`gutenberg/book/v4/{id}` cache and schema v10 `files` column), selecting `application/zip` whenever a zip pairs it with inner or `application/octet-stream` MIME types. |
+| **`language` input alias on both discovery tools** | Callers filtering one language commonly send `language` instead of `languages`. `inputAliases: { language: 'languages' }` keeps advertised `tools/list` schemas unchanged, preserves all `languages` coercion/validation/notices, rejects conflicting both-key calls with a recovery hint, and emits canonical `languages` in browse continuations. |
 
 ---
 

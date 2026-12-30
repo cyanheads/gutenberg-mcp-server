@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.4.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/gutenberg-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/gutenberg-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/gutenberg-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.4.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/gutenberg-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/gutenberg-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/gutenberg-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -36,7 +36,7 @@ Project Gutenberg's library of 78,000+ public-domain books. Search by title, aut
 | Tool | Description |
 |:-----|:------------|
 | `gutenberg_search_books` | Search editions by title, people, table of contents, classification, language, format, and copyright status |
-| `gutenberg_get_book` | Look up an edition’s credits, alternative titles, edition and series statements, contents, classification, release date, imprint, reading-ease note, and formats |
+| `gutenberg_get_book` | Look up an edition’s credits, alternative titles, edition and series statements, contents, classification, release date, imprint, reading-ease note, formats, and paginated RDF files |
 | `gutenberg_get_text` | Retrieve a book's plain-text content stripped of license boilerplate, with offset/limit chunking or a `find` jump to a passage |
 | `gutenberg_browse_popular` | Rank editions by recent downloads with language, topic, format, media type, classification, or copyright filters |
 
@@ -49,10 +49,10 @@ The published [gutenberg-guide](./skills/gutenberg-guide/SKILL.md) skill covers 
 ### `gutenberg_search_books` <sub>tool</sub>
 
 - Use `query` for words in titles and author names. The local mirror also matches alternative titles. Use `author` for one creator’s name and aliases, `translator` or `editor` for those credits, `contributor` for other credited roles, and `contents` for a phrase in a collection’s table of contents.
-- Combine with `topic`, `languages` (e.g. `en`), `author_year_start`, `author_year_end`, `ids`, `mime_type`, or `copyright` (`"false"` means public domain in the USA). `media_type` selects any listed catalog type (`Text`, `Sound`, `Dataset`, `Image`, `MovingImage`, `Collection`, `StillImage`), and `lcc` selects any listed Library of Congress Classification prefix.
+- Combine with `topic`, `languages` (e.g. `en`; `language` is also accepted as an alias — supply one spelling per call), `author_year_start`, `author_year_end`, `ids`, `mime_type`, or `copyright` (`"false"` means public domain in the USA). `media_type` selects any listed catalog type (`Text`, `Sound`, `Dataset`, `Image`, `MovingImage`, `Collection`, `StillImage`), and `lcc` selects any listed Library of Congress Classification prefix.
 - With both author-year bounds, `author_year_start` is the earlier year and one author must meet both. The live fallback checks the bounds separately and says so in a notice
-- `sort` is `popular` (default) or `ascending`/`descending` by Gutenberg ID. Search defaults to 20 books per page. Pass `limit` to request a different size, up to 32. Keep the same `limit` as you advance `page` while `hasMore` is true.
-- The mirror ignores case, accents, curly quotes, initial spacing, and dashes across `query`, `author`, `contributor`, `editor`, `contents`, `translator`, and `topic` matching, keeping runs of initials together and starting phrase terms at word boundaries. On `query`, `author`, `contributor`, `translator`, and `editor`, it also ignores `, ; : " ( ) [ ]` at word ends (and standalone `&` when other words remain), and retries once without leading/trailing `?`, `!`, or `'` when a search matches nothing. Gutendex uses its own matching rules. A text filter holding only accents, marks, or dashes, such as a lone `´` or `---`, fails with `unsearchable_filter`.
+- `sort` is `popular` (default; an empty `""` also uses the default) or `ascending`/`descending` by Gutenberg ID. Search defaults to 20 books per page. Pass `limit` to request a different size, up to 32. Keep the same `limit` as you advance `page` while `hasMore` is true.
+- The mirror ignores case, accents, curly quotes, initial spacing, and dashes across `query`, `author`, `contributor`, `editor`, `contents`, `translator`, and `topic` matching, keeping runs of spaced single initials together (breaking across dropped tokens, trimmed outer punctuation, and multi-initial words) and starting phrase terms at word boundaries. On `query`, `author`, `contributor`, `translator`, and `editor`, it also ignores `, ; : " ( ) [ ]` at word ends (and standalone `&` when other words remain), and retries once without leading/trailing `?`, `!`, or `'` when a search matches nothing. Gutendex uses its own matching rules. A text filter holding only accents, marks, or dashes, such as a lone `´` or `---`, fails with `unsearchable_filter`.
 - Search and browse rows include `translators`, `editors` (`null` when an older live Gutendex omits them), `media_type`, `lcc`, `is_readable`, and `has_plain_text`. `catalogSource` identifies a local `mirror` or `live` Gutendex answer. `catalogAsOf` gives the last recorded archive timestamp when available. An empty ID selection consults neither catalog and omits both fields.
 - Author, contributor, editor, contents, media-type, and LCC filters require the mirror (`filter_requires_mirror`). Gutendex fallback reports `translator_requires_mirror` for a translator filter and `query_requires_mirror` for more than four query words. Exhausted pages report `page_out_of_range`, and a start year later than the end year reports `reversed_year_range`. Upstream failures report `catalog_rejected` or `catalog_unavailable`.
 
@@ -61,7 +61,7 @@ The published [gutenberg-guide](./skills/gutenberg-guide/SKILL.md) skill covers 
 ### `gutenberg_get_book` <sub>tool</sub>
 
 - `gutenberg_get_book` and `gutenberg_get_text` also accept `book_id` as an alias for `id`. Supply one spelling per call.
-- Returns the full `formats` map, authors with aliases and cataloged English Wikipedia links, translators, editors, and role-tagged contributors.
+- Returns the full `formats` map plus a paginated `files` list (`url`, `mime_type`, `size_bytes`) of every RDF file in document order (up to 100 entries per call; pass `files_offset: files_next_offset` to page multi-track audiobooks, alternate editions, and archives; `files_total` reports the full count), alongside authors with aliases and cataloged English Wikipedia links, translators, editors, and role-tagged contributors.
 - Compare editions using `alternative_titles`, `edition`, `series`, `contents`, `lcc`, `release_date`, `source_imprint`, and `reading_ease`. Detail identifies whether the local mirror or per-book RDF supplied the record. A null catalog field is unavailable. An inspected empty list is `[]`.
 - Also includes `is_readable`, `has_plain_text`, `summary`, `source_notes`, and the edition’s downloads in the last 30 days.
 - Reads the local mirror, then the book's own record on the content mirror. Fails with `not_found`, `catalog_rejected`, or `catalog_unavailable`
@@ -86,8 +86,8 @@ The published [gutenberg-guide](./skills/gutenberg-guide/SKILL.md) skill covers 
 ### `gutenberg_browse_popular` <sub>tool</sub>
 
 - Returns up to 32 titles (`limit`, default 20), most downloaded in the last 30 days first. `requestedLimit` and `appliedLimit` report the cap
-- Optional `languages`, `topic`, `mime_type`, `media_type`, `lcc`, and `copyright` filters work as in search. `totalInCatalog` gives the full count
-- Output reports truncation and carries a `continuation` pointing at `gutenberg_search_books`. Empty results succeed with a notice. Mirror-only filters can fail with `filter_requires_mirror`, and a topic holding only accents, marks, or dashes fails with `unsearchable_filter`. Upstream failures use `catalog_rejected` or `catalog_unavailable`.
+- Optional `languages` (`language` is also accepted as an alias — supply one spelling per call), `topic`, `mime_type`, `media_type`, `lcc`, and `copyright` filters work as in search. `totalInCatalog` gives the full count
+- Output reports truncation and carries a `continuation` pointing at `gutenberg_search_books` (emitting canonical `languages`). Empty results succeed with a notice. Mirror-only filters can fail with `filter_requires_mirror`, and a topic holding only accents, marks, or dashes fails with `unsearchable_filter`. Upstream failures use `catalog_rejected` or `catalog_unavailable`.
 
 ---
 
@@ -159,7 +159,7 @@ No API key required. For Docker or a source build, see [Running the server](#run
 | `OTEL_ENABLED` | Enable [OpenTelemetry instrumentation](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
 | `MCP_USAGE_REPORTING` | Set to `true` to send a daily summary of tool-call counts, failure types, and latency. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | Unset (off) |
 
-Build the local catalog with `npx -y @cyanheads/gutenberg-mcp-server mirror init` and check it with `mirror verify`; `mirror refresh` re-harvests when the archive changes or the catalog still has rows missing RDF metadata (`author_aliases` or `series`). Until the v6 metadata repair completes, affected searches and LCC-filtered popular lists report partial coverage. The download is spooled beside the catalog before parsing. An interrupted transfer can resume when the mirror confirms the same archive. Each command runs under Node or Bun from any directory and prints `mirror path: <absolute path>` first. From a source checkout, `bun run mirror:init`, `mirror:verify`, and `mirror:refresh` run the built `dist/` (build first). The server never harvests on startup, and answers searches from Gutendex and book lookups from each book's RDF record until the first harvest completes. Keep the catalog up to date with `mirror refresh` on a host scheduler, or set `GUTENBERG_MIRROR_REFRESH_CRON`.
+Build the local catalog with `npx -y @cyanheads/gutenberg-mcp-server mirror init` and check it with `mirror verify`; `mirror refresh` re-harvests when the archive changes or the catalog still has rows missing RDF metadata (`author_aliases`, `series`, or `files`). Until the v6 metadata repair completes, affected searches and LCC-filtered popular lists report partial coverage. The download is spooled beside the catalog before parsing. An interrupted transfer can resume when the mirror confirms the same archive. Each command runs under Node or Bun from any directory and prints `mirror path: <absolute path>` first. From a source checkout, `bun run mirror:init`, `mirror:verify`, and `mirror:refresh` run the built `dist/` (build first). The server never harvests on startup, and answers searches from Gutendex and book lookups from each book's RDF record until the first harvest completes. Keep the catalog up to date with `mirror refresh` on a host scheduler, or set `GUTENBERG_MIRROR_REFRESH_CRON`.
 
 An existing `./.mirror/gutenberg-catalog.sqlite` is read only when `GUTENBERG_MIRROR_PATH` points at it. A blank or unsubstituted `${…}` value for any of these variables reads as unset.
 
@@ -177,7 +177,7 @@ The server sends tool-call counts, failure types, latency, server and runtime ve
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 - **Clone and install:**
 
