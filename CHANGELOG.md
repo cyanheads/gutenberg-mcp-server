@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.2](changelog/0.4.x/0.4.2.md) — 2026-12-30
+
+Adds paginated RDF files on gutenberg_get_book (schema v10, cache v4) and a language alias on discovery tools, fixes mirror initial-run boundaries and blank sort handling, and updates the runtime and container baseline to Bun 1.5.0 with mcp-ts-core 0.13.29.
+
 ## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-25
 
 Mirror search fixes initial runs, phrase word boundaries, and surrounding punctuation; discovery adds editor filtering, row translators/editors, and media_type guidance; gutenberg_get_book adds edition/series and gutenberg_get_text adds all_matches line contexts.
